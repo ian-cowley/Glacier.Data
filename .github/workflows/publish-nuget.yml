@@ -68,15 +68,25 @@ jobs:
         run: dotnet pack src/Glacier.Data/Glacier.Data.csproj --configuration Release --no-build -p:UseLocalProjectReferences=false --output packages
 
       - name: NuGet login (OIDC Trusted Publishing)
+        id: login
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')
         uses: NuGet/login@v1
-        id: login
+        continue-on-error: true
         with:
           user: spuriousbugfix
 
       - name: Publish to nuget.org
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')
-        run: dotnet nuget push "packages/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
+        env:
+          OIDC_NUGET_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+          LEGACY_NUGET_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          EFFECTIVE_KEY="${OIDC_NUGET_KEY:-$LEGACY_NUGET_KEY}"
+          if [ -z "$EFFECTIVE_KEY" ]; then
+            echo "::warning::Skipping nuget.org push: NuGet OIDC Trusted Publishing policy not yet configured for this repository (and NUGET_API_KEY secret is unset). Configure Trusted Publishing on nuget.org for ian-cowley/Glacier.Data and re-run."
+            exit 0
+          fi
+          dotnet nuget push "packages/*.nupkg" --api-key "$EFFECTIVE_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       - name: Publish to GitHub Packages
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')

@@ -15,7 +15,7 @@ public class TelemetryTests
         byte[] sample = "brain.Event:2"u8.ToArray();
         uint masked = TfEventWriter.ComputeMaskedCrc32c(sample);
         uint unmasked = TfEventWriter.UnmaskCrc32c(masked);
-        uint directCrc = Glacier.Formats.Hashing.Crc32c.Compute(sample);
+        uint directCrc = TfEventWriter.ComputeCrc32c(sample);
 
         Assert.Equal(directCrc, unmasked);
     }

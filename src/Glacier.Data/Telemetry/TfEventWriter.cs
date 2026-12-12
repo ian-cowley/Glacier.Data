@@ -3,8 +3,11 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 using System.Text;
-using Glacier.Formats.Hashing;
 using Glacier.Tensor.Core;
 
 namespace Glacier.Data.Telemetry;
@@ -211,11 +214,113 @@ public sealed class TfEventWriter : IDisposable
     }
 
     /// <summary>
-    /// Computes the masked CRC-32C checksum for <paramref name="data"/> using hardware-accelerated <see cref="Crc32c"/>.
+    /// Computes the Castagnoli CRC-32C (polynomial <c>0x82F63B78</c>) checksum for <paramref name="data"/>
+    /// using SSE4.2 / ARM64 hardware intrinsics when supported and a lookup table fallback otherwise.
+    /// </summary>
+    public static uint ComputeCrc32c(ReadOnlySpan<byte> data)
+    {
+        return CastagnoliCrc32c.Compute(data);
+    }
+
+    /// <summary>
+    /// Computes the masked CRC-32C checksum for <paramref name="data"/> using hardware-accelerated Castagnoli CRC-32C.
     /// </summary>
     public static uint ComputeMaskedCrc32c(ReadOnlySpan<byte> data)
     {
-        return MaskCrc32c(Crc32c.Compute(data));
+        return MaskCrc32c(CastagnoliCrc32c.Compute(data));
+    }
+
+    private static class CastagnoliCrc32c
+    {
+        private static readonly uint[] Table = InitializeTable();
+
+        private static uint[] InitializeTable()
+        {
+            var table = new uint[256];
+            const uint poly = 0x82F63B78u;
+            for (uint i = 0; i < 256; i++)
+            {
+                uint crc = i;
+                for (int j = 0; j < 8; j++)
+                {
+                    crc = (crc & 1) != 0 ? (crc >> 1) ^ poly : crc >> 1;
+                }
+                table[i] = crc;
+            }
+            return table;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static uint Compute(ReadOnlySpan<byte> data)
+        {
+            return Update(0xFFFFFFFFu, data) ^ 0xFFFFFFFFu;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint Update(uint crc, ReadOnlySpan<byte> data)
+        {
+            if (data.IsEmpty) return crc;
+
+            ref byte ptr = ref MemoryMarshal.GetReference(data);
+            int len = data.Length;
+            int offset = 0;
+
+            if (Sse42.IsSupported)
+            {
+                if (Sse42.X64.IsSupported)
+                {
+                    ulong crc64 = crc;
+                    while (len - offset >= 8)
+                    {
+                        ulong val = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref ptr, offset));
+                        crc64 = Sse42.X64.Crc32(crc64, val);
+                        offset += 8;
+                    }
+                    crc = (uint)crc64;
+                }
+                else
+                {
+                    while (len - offset >= 4)
+                    {
+                        uint val = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref ptr, offset));
+                        crc = Sse42.Crc32(crc, val);
+                        offset += 4;
+                    }
+                }
+
+                while (len - offset > 0)
+                {
+                    crc = Sse42.Crc32(crc, Unsafe.Add(ref ptr, offset));
+                    offset++;
+                }
+                return crc;
+            }
+
+            if (Crc32.Arm64.IsSupported)
+            {
+                while (len - offset >= 8)
+                {
+                    ulong val = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref ptr, offset));
+                    crc = Crc32.Arm64.ComputeCrc32C(crc, val);
+                    offset += 8;
+                }
+
+                while (len - offset > 0)
+                {
+                    crc = Crc32.ComputeCrc32C(crc, Unsafe.Add(ref ptr, offset));
+                    offset++;
+                }
+                return crc;
+            }
+
+            while (offset < len)
+            {
+                byte val = Unsafe.Add(ref ptr, offset);
+                crc = (crc >> 8) ^ Table[(crc & 0xFF) ^ val];
+                offset++;
+            }
+            return crc;
+        }
     }
 
     private void WriteFileVersionHeader()

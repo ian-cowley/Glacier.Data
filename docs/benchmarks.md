@@ -45,7 +45,7 @@ Each run packs and synchronizes gradients for a 2-layer `Sequential` (`Linear(25
 
 ## 3. TensorBoard `.tfevents` Writer (`TelemetryBenchmarks`)
 
-Each run encodes `tensorflow.Event` Protobuf payloads and computes hardware-accelerated Castagnoli masked CRC-32C checksums (`Glacier.Formats.Hashing.Crc32c`).
+Each run encodes `tensorflow.Event` Protobuf payloads and computes hardware-accelerated Castagnoli masked CRC-32C checksums (`TfEventWriter.ComputeMaskedCrc32c`).
 
 | Method | Mean | StdDev | Per-Item Cost | Allocated |
 | :--- | ---: | ---: | ---: | ---: |

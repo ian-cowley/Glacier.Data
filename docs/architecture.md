@@ -109,7 +109,7 @@ sequenceDiagram
 
 ## 6. Telemetry Binary Layout (`TfEventWriter`)
 
-`TfEventWriter` writes standard TensorFlow TFRecord frames using zero-reflection Protobuf encoding and hardware-accelerated `Glacier.Formats.Hashing.Crc32c`.
+`TfEventWriter` writes standard TensorFlow TFRecord frames using zero-reflection Protobuf encoding and built-in SSE4.2/ARM64 Castagnoli CRC-32C hardware intrinsics.
 
 ```text
 TFRecord Frame Layout (Little-Endian)

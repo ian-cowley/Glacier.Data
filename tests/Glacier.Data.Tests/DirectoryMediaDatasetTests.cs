@@ -4,7 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
-using Glacier.Formats.Hashing;
+using Glacier.Data.Telemetry;
 using Xunit;
 
 namespace Glacier.Data.Tests;
@@ -180,7 +180,7 @@ public class DirectoryMediaDatasetTests
 
         // Simple IEEE CRC32 (not checked by our reader, but keeps chunk well-formed)
         Span<byte> crcBytes = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(crcBytes, Crc32c.Compute(data));
+        BinaryPrimitives.WriteUInt32BigEndian(crcBytes, TfEventWriter.ComputeCrc32c(data));
         s.Write(crcBytes);
     }
 
