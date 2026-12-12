@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>preview</LangVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS1591;CS8981</NoWarn>
+
+    <!-- NuGet Package Properties -->
+    <PackageId>Glacier.Data</PackageId>
+    <Version>1.0.0</Version>
+    <PackageReleaseNotes>v1.0.0: Initial release featuring tf.data-style composable dataset pipelines, Polaris DataFrame/Arrow/Parquet and pure C# PNG/BMP/PPM/TGA/WAV directory ingestion, multi-worker AsyncPrefetchDataLoader with PinnedBatchMemoryPool, Keras-style GlacierModel training/callbacks, DdpGradientBucketer over InMemoryRingTransport/socket AllReduce, and pure C# masked-CRC32C .tfevents + JSONL GlacierRunLogBridge.</PackageReleaseNotes>
+    <Authors>Ian Cowley</Authors>
+    <Company>Glacier High-Performance Ecosystem</Company>
+    <Description>Pure C# .NET 10 Native AOT data pipeline, Keras-style model training loop, DDP gradient bucketer, and TensorBoard .tfevents / JSONL telemetry bridge for the Glacier ecosystem.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/ian-cowley/Glacier.Data</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ian-cowley/Glacier.Data.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>data;dataloader;training;keras;ddp;allreduce;tensorboard;tfevents;polaris;arrow;parquet;net10;aot;glacier</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Glacier.Data.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../../Glacier.Tensor/src/Glacier.Tensor/Glacier.Tensor.csproj" Condition="Exists('../../../Glacier.Tensor/src/Glacier.Tensor/Glacier.Tensor.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Tensor" Condition="!Exists('../../../Glacier.Tensor/src/Glacier.Tensor/Glacier.Tensor.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="../../../Glacier.Compute/src/Glacier.Compute/Glacier.Compute.csproj" Condition="Exists('../../../Glacier.Compute/src/Glacier.Compute/Glacier.Compute.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Compute" Condition="!Exists('../../../Glacier.Compute/src/Glacier.Compute/Glacier.Compute.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="../../../Glacier.Polaris/src/Glacier.Polaris/Glacier.Polaris.csproj" Condition="Exists('../../../Glacier.Polaris/src/Glacier.Polaris/Glacier.Polaris.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Polaris" Condition="!Exists('../../../Glacier.Polaris/src/Glacier.Polaris/Glacier.Polaris.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="../../../Glacier.Formats/src/Glacier.Formats/Glacier.Formats.csproj" Condition="Exists('../../../Glacier.Formats/src/Glacier.Formats/Glacier.Formats.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Formats" Condition="!Exists('../../../Glacier.Formats/src/Glacier.Formats/Glacier.Formats.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+  </ItemGroup>
+</Project>
