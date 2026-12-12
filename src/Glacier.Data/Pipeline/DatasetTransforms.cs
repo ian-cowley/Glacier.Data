@@ -327,8 +327,22 @@ public static class DatasetTransforms
         private int _iteration;
         private int[]? _cachedOrder;
 
+        internal IRandomAccessDataset<T> InnerSource => source;
         public int Length => source.Length;
         public long? Count => source.Count;
+
+        internal int[] NextOrder()
+        {
+            int iter = reshuffleEachIteration ? Interlocked.Increment(ref _iteration) - 1 : 0;
+            int[] order = (!reshuffleEachIteration && _cachedOrder != null)
+                ? _cachedOrder
+                : BuildPermutation(iter);
+            if (!reshuffleEachIteration)
+            {
+                _cachedOrder = order;
+            }
+            return order;
+        }
 
         public T GetItem(int index)
         {
@@ -343,15 +357,7 @@ public static class DatasetTransforms
 
         public IEnumerable<T> Enumerate()
         {
-            int iter = reshuffleEachIteration ? Interlocked.Increment(ref _iteration) - 1 : 0;
-            int[] order = (!reshuffleEachIteration && _cachedOrder != null)
-                ? _cachedOrder
-                : BuildPermutation(iter);
-
-            if (!reshuffleEachIteration)
-            {
-                _cachedOrder = order;
-            }
+            int[] order = NextOrder();
 
             for (int i = 0; i < order.Length; i++)
             {
@@ -491,6 +497,50 @@ public static class DatasetTransforms
 
         public IEnumerable<TensorBatch> Enumerate()
         {
+            if (source is TensorDataset tensorDs)
+            {
+                int n = tensorDs.Length;
+                for (int start = 0; start < n; start += batchSize)
+                {
+                    int count = Math.Min(batchSize, n - start);
+                    if (dropLast && count < batchSize) yield break;
+                    if (tensorDs.TryCollateContiguousBatch(start, count, stagingPool, out var fastBatch) && fastBatch != null)
+                    {
+                        yield return fastBatch;
+                    }
+                    else
+                    {
+                        var fallback = new List<TensorSample>(count);
+                        for (int k = 0; k < count; k++) fallback.Add(tensorDs.GetItem(start + k));
+                        yield return CollateSamples(fallback, stagingPool);
+                    }
+                }
+                yield break;
+            }
+
+            if (source is ShuffledRandomAccessDataset<TensorSample> shuffled &&
+                shuffled.InnerSource is TensorDataset shuffledTensorDs)
+            {
+                int[] order = shuffled.NextOrder();
+                int n = order.Length;
+                for (int start = 0; start < n; start += batchSize)
+                {
+                    int count = Math.Min(batchSize, n - start);
+                    if (dropLast && count < batchSize) yield break;
+                    if (shuffledTensorDs.TryCollateBatch(order.AsSpan(start, count), stagingPool, out var fastBatch) && fastBatch != null)
+                    {
+                        yield return fastBatch;
+                    }
+                    else
+                    {
+                        var fallback = new List<TensorSample>(count);
+                        for (int k = 0; k < count; k++) fallback.Add(shuffledTensorDs.GetItem(order[start + k]));
+                        yield return CollateSamples(fallback, stagingPool);
+                    }
+                }
+                yield break;
+            }
+
             var buffer = new List<TensorSample>(batchSize);
             try
             {

@@ -328,6 +328,9 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
         {
             workers[w] = Task.Run(async () =>
             {
+                var tensorDs = _randomAccessSamples as TensorDataset;
+                List<TensorSample>? samples = tensorDs == null ? new List<TensorSample>(batchSize) : null;
+
                 while (!token.IsCancellationRequested)
                 {
                     int bIdx = Interlocked.Increment(ref nextBatchIdx);
@@ -335,10 +338,23 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
 
                     int start = bIdx * batchSize;
                     int count = Math.Min(batchSize, totalSamples - start);
-                    var samples = new List<TensorSample>(count);
                     TensorBatch? batch = null;
                     try
                     {
+                        if (tensorDs != null)
+                        {
+                            bool ok = _options.Shuffle
+                                ? tensorDs.TryCollateBatch(indices.AsSpan(start, count), _activePool, out batch)
+                                : tensorDs.TryCollateContiguousBatch(start, count, _activePool, out batch);
+                            if (ok && batch != null)
+                            {
+                                await channel.Writer.WriteAsync(batch, token).ConfigureAwait(false);
+                                batch = null;
+                                continue;
+                            }
+                        }
+
+                        samples ??= new List<TensorSample>(batchSize);
                         for (int k = 0; k < count; k++)
                         {
                             samples.Add(_randomAccessSamples.GetItem(indices[start + k]));
@@ -351,7 +367,11 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
                     catch
                     {
                         batch?.Dispose();
-                        foreach (var s in samples) s.Dispose();
+                        if (samples != null)
+                        {
+                            foreach (var s in samples) s.Dispose();
+                            samples.Clear();
+                        }
                         throw;
                     }
                 }

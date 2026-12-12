@@ -121,6 +121,129 @@ public sealed class TensorDataset : IRandomAccessDataset<TensorSample>, IDisposa
         }
     }
 
+    internal bool TryCollateContiguousBatch(
+        int start,
+        int count,
+        PinnedBatchMemoryPool? stagingPool,
+        out TensorBatch? batch)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (count <= 0 || !_features.IsContiguous || _features.ElementOffset != 0 ||
+            (_labels != null && (!_labels.IsContiguous || _labels.ElementOffset != 0)))
+        {
+            batch = null;
+            return false;
+        }
+
+        Shape8 featShape = BuildBatchShape(count, _featureSampleShape);
+        bool isPinned = stagingPool != null;
+        Tensor<float> batchFeatures = stagingPool != null
+            ? stagingPool.RentTensor(featShape)
+            : new Tensor<float>(featShape);
+
+        Tensor<float>? batchLabels = null;
+        try
+        {
+            int featRowElems = _length > 0 ? checked((int)(_features.ElementCount / _length)) : 0;
+            _features.AsSpan().Slice(checked(start * featRowElems), checked(count * featRowElems))
+                .CopyTo(batchFeatures.AsSpan());
+
+            if (_labels != null && _labelSampleShape != null)
+            {
+                Shape8 lblShape = BuildBatchShape(count, _labelSampleShape);
+                batchLabels = stagingPool != null
+                    ? stagingPool.RentTensor(lblShape)
+                    : new Tensor<float>(lblShape);
+                int lblRowElems = _length > 0 ? checked((int)(_labels.ElementCount / _length)) : 0;
+                _labels.AsSpan().Slice(checked(start * lblRowElems), checked(count * lblRowElems))
+                    .CopyTo(batchLabels.AsSpan());
+            }
+
+            batch = new TensorBatch(batchFeatures, batchLabels, count, isPinned);
+            return true;
+        }
+        catch
+        {
+            batchFeatures.Dispose();
+            batchLabels?.Dispose();
+            throw;
+        }
+    }
+
+    internal bool TryCollateBatch(
+        ReadOnlySpan<int> indices,
+        PinnedBatchMemoryPool? stagingPool,
+        out TensorBatch? batch)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        int count = indices.Length;
+        if (count <= 0 || !_features.IsContiguous || _features.ElementOffset != 0 ||
+            (_labels != null && (!_labels.IsContiguous || _labels.ElementOffset != 0)))
+        {
+            batch = null;
+            return false;
+        }
+
+        Shape8 featShape = BuildBatchShape(count, _featureSampleShape);
+        bool isPinned = stagingPool != null;
+        Tensor<float> batchFeatures = stagingPool != null
+            ? stagingPool.RentTensor(featShape)
+            : new Tensor<float>(featShape);
+
+        Tensor<float>? batchLabels = null;
+        try
+        {
+            int featRowElems = _length > 0 ? checked((int)(_features.ElementCount / _length)) : 0;
+            ReadOnlySpan<float> srcFeat = _features.AsSpan();
+            Span<float> dstFeat = batchFeatures.AsSpan();
+            for (int i = 0; i < count; i++)
+            {
+                int idx = indices[i];
+                srcFeat.Slice(checked(idx * featRowElems), featRowElems)
+                    .CopyTo(dstFeat.Slice(checked(i * featRowElems), featRowElems));
+            }
+
+            if (_labels != null && _labelSampleShape != null)
+            {
+                Shape8 lblShape = BuildBatchShape(count, _labelSampleShape);
+                batchLabels = stagingPool != null
+                    ? stagingPool.RentTensor(lblShape)
+                    : new Tensor<float>(lblShape);
+                int lblRowElems = _length > 0 ? checked((int)(_labels.ElementCount / _length)) : 0;
+                ReadOnlySpan<float> srcLbl = _labels.AsSpan();
+                Span<float> dstLbl = batchLabels.AsSpan();
+                for (int i = 0; i < count; i++)
+                {
+                    int idx = indices[i];
+                    srcLbl.Slice(checked(idx * lblRowElems), lblRowElems)
+                        .CopyTo(dstLbl.Slice(checked(i * lblRowElems), lblRowElems));
+                }
+            }
+
+            batch = new TensorBatch(batchFeatures, batchLabels, count, isPinned);
+            return true;
+        }
+        catch
+        {
+            batchFeatures.Dispose();
+            batchLabels?.Dispose();
+            throw;
+        }
+    }
+
+    private static Shape8 BuildBatchShape(int batchSize, int[] sampleDims)
+    {
+        if (sampleDims.Length >= 8)
+            throw new InvalidOperationException("Cannot add batch dimension to a rank-8 tensor.");
+        Span<int> dims = stackalloc int[sampleDims.Length + 1];
+        dims[0] = batchSize;
+        for (int i = 0; i < sampleDims.Length; i++)
+        {
+            dims[i + 1] = sampleDims[i];
+        }
+        return new Shape8(dims);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {

@@ -15,6 +15,7 @@ public class DataLoaderBenchmarks
     private Tensor<float> _features = null!;
     private Tensor<float> _labels = null!;
     private TensorDataset _dataset = null!;
+    private IDataset<TensorSample> _augmentedDataset = null!;
     private PinnedBatchMemoryPool _pinnedPool = null!;
 
     [GlobalSetup]
@@ -23,6 +24,7 @@ public class DataLoaderBenchmarks
         _features = TensorFloatExtensions.RandomUniform([SampleCount, FeatureDim], -1f, 1f, seed: 42);
         _labels = Tensor<float>.Zeros(SampleCount, 1);
         _dataset = new TensorDataset(_features, _labels);
+        _augmentedDataset = _dataset.Augment(TensorAugmentations.GaussianNoise(0.05f), seed: 7);
         _pinnedPool = new PinnedBatchMemoryPool(maxRetainedPerBucket: 16);
     }
 
@@ -83,6 +85,50 @@ public class DataLoaderBenchmarks
     public async Task<int> PinnedFourWorkers()
     {
         using var loader = new AsyncPrefetchDataLoader(_dataset, new DataLoaderOptions
+        {
+            BatchSize = BatchSize,
+            PrefetchCount = 4,
+            NumWorkers = 4,
+            UsePinnedMemory = true
+        }, _pinnedPool);
+
+        int total = 0;
+        await foreach (var batch in loader.ReadAllAsync())
+        {
+            using (batch)
+            {
+                total += batch.BatchSize;
+            }
+        }
+        return total;
+    }
+
+    [Benchmark(Description = "AsyncPrefetchDataLoader (GaussianNoise Augment, PinnedPool, 1 Worker)")]
+    public async Task<int> AugmentedSingleWorker()
+    {
+        using var loader = new AsyncPrefetchDataLoader(_augmentedDataset, new DataLoaderOptions
+        {
+            BatchSize = BatchSize,
+            PrefetchCount = 4,
+            NumWorkers = 1,
+            UsePinnedMemory = true
+        }, _pinnedPool);
+
+        int total = 0;
+        await foreach (var batch in loader.ReadAllAsync())
+        {
+            using (batch)
+            {
+                total += batch.BatchSize;
+            }
+        }
+        return total;
+    }
+
+    [Benchmark(Description = "AsyncPrefetchDataLoader (GaussianNoise Augment, PinnedPool, 4 Workers)")]
+    public async Task<int> AugmentedFourWorkers()
+    {
+        using var loader = new AsyncPrefetchDataLoader(_augmentedDataset, new DataLoaderOptions
         {
             BatchSize = BatchSize,
             PrefetchCount = 4,

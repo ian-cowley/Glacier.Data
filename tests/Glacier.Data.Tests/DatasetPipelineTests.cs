@@ -132,4 +132,27 @@ public class DatasetPipelineTests
         Assert.Equal(0, pool.ActivePinnedBytes);
         Assert.True(pool.PoolHits > 0);
     }
+
+    [Fact]
+    public void TensorDataset_StridedViewFallbackAndFastPath_ProduceExactBatches()
+    {
+        using var baseTensor = Tensor<float>.FromArray([
+            1f, 2f, 3f,
+            4f, 5f, 6f
+        ], 2, 3);
+        using var transposed = baseTensor.Transpose(); // [3, 2] non-contiguous view
+        Assert.False(transposed.IsContiguous);
+
+        using var stridedDs = new TensorDataset(transposed);
+        var batches = stridedDs.Batch(2).Enumerate().ToList();
+        Assert.Equal(2, batches.Count);
+        Assert.Equal(2, batches[0].BatchSize);
+        Assert.Equal(1f, batches[0].Features[0, 0]);
+        Assert.Equal(4f, batches[0].Features[0, 1]);
+        Assert.Equal(2f, batches[0].Features[1, 0]);
+        Assert.Equal(5f, batches[0].Features[1, 1]);
+        Assert.Equal(3f, batches[1].Features[0, 0]);
+        Assert.Equal(6f, batches[1].Features[0, 1]);
+        foreach (var b in batches) b.Dispose();
+    }
 }

@@ -22,13 +22,17 @@ Each run streams `2,048` samples of `[128]` `float` features (`BatchSize = 64`, 
 
 | Method | Mean | StdDev | Ratio | Allocated |
 | :--- | ---: | ---: | ---: | ---: |
-| `AsyncPrefetchDataLoader (Unpooled, 1 Worker)` | `1.234 ms` | `0.1021 ms` | `1.00x` | `1.41 MB` |
-| `AsyncPrefetchDataLoader (PinnedPool, 1 Worker)` | **`1.130 ms`** | `0.0542 ms` | **`0.92x`** | `1.41 MB` |
-| `AsyncPrefetchDataLoader (PinnedPool, 4 Workers)` | `2.856 ms` | `0.1048 ms` | `2.32x` | `1.44 MB` |
+| `AsyncPrefetchDataLoader (Unpooled, 1 Worker)` | `186.77 us` | `7.758 us` | `1.00x` | `18.72 KB` |
+| `AsyncPrefetchDataLoader (PinnedPool, 1 Worker)` | **`86.16 us`** | `3.676 us` | **`0.46x`** | `21.85 KB` |
+| `AsyncPrefetchDataLoader (PinnedPool, 4 Workers)` | **`84.28 us`** | `0.441 us` | **`0.45x`** | `32.47 KB` |
+| `AsyncPrefetchDataLoader (GaussianNoise Augment, PinnedPool, 1 Worker)` | `8,578.52 us` | `166.882 us` | `45.98x` | `3,062.27 KB` |
+| `AsyncPrefetchDataLoader (GaussianNoise Augment, PinnedPool, 4 Workers)` | **`3,812.31 us`** | `24.498 us` | **`20.44x`** | `3,072.36 KB` |
 
-> [!NOTE]
-> For lightweight in-memory `TensorDataset` slicing, 1 worker avoids cross-thread scheduling overhead and beats unpooled allocation by `8%`.
-> Use `NumWorkers > 1` when batches run heavy image decoding, audio decoding, or CPU tensor augmentations.
+### Investigation Findings: Why 4 Workers Previously Lagged 1 Worker (`2.86 ms` vs `1.13 ms`)
+
+In `v1.0.0`, `AsyncPrefetchDataLoader` collated batches by calling `TensorDataset.GetItem(i)` for all `2,048` samples. That path created `4` `Tensor<float>` views, `1` `TensorSample`, and `4` atomic CAS reference-count updates per sample (`1.41 MB` of heap allocations). Across `4` worker threads, all cores hammered the same `NativeMemoryBlock<float>` reference-count cache lines (`32,768` cross-core `Interlocked.CompareExchange` operations), inflating `4`-worker latency to `2.856 ms`.
+
+Adding `TensorDataset.TryCollateContiguousBatch` and `TryCollateBatch` removed per-sample `TensorSample` allocations and cross-core refcount contention. That change cut `PinnedPool` latency by `13.1x` for `1` worker (`1.130 ms` -> `86.16 us`), `33.9x` for `4` workers (`2.856 ms` -> `84.28 us`), and heap allocations by `~65x` (`1.41 MB` -> `21.85 KB`). On CPU-bound `GaussianNoise` augmentation, `4` workers deliver a **`2.25x`** speedup (`8.58 ms` -> `3.81 ms`).
 
 ---
 

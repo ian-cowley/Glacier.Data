@@ -12,8 +12,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Data</PackageId>
-    <Version>1.0.0</Version>
-    <PackageReleaseNotes>v1.0.0: Initial release featuring tf.data-style composable dataset pipelines, Polaris DataFrame/Arrow/Parquet and pure C# PNG/BMP/PPM/TGA/WAV directory ingestion, multi-worker AsyncPrefetchDataLoader with PinnedBatchMemoryPool, Keras-style GlacierModel training/callbacks, DdpGradientBucketer over InMemoryRingTransport/socket AllReduce, and pure C# masked-CRC32C .tfevents + JSONL GlacierRunLogBridge.</PackageReleaseNotes>
+    <Version>1.1.0-preview.1</Version>
+    <PackageReleaseNotes>v1.1.0-preview.1: Added zero-allocation TensorDataset fast-path batch collation (eliminating per-sample Tensor/CAS refcount overhead), self-contained SSE4.2/ARM64 Castagnoli CRC-32C in TfEventWriter, and updated Glacier.Tensor 1.4.0 / Glacier.Compute 1.2.0 alignment.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# .NET 10 Native AOT data pipeline, Keras-style model training loop, DDP gradient bucketer, and TensorBoard .tfevents / JSONL telemetry bridge for the Glacier ecosystem.</Description>
