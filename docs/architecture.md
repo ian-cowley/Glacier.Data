@@ -8,20 +8,22 @@
 `Glacier.Data` connects tabular, tensor, and directory media sources to `Glacier.Tensor` training loops and `Glacier.Compute` distributed collectives. Every hot path targets `.NET 10` `Native AOT` without runtime reflection.
 
 ```mermaid
-%%{init: {'theme': 'dark', 'themeVariables': { 'darkMode': true }}}%%
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart LR
     Sources["Data Sources\n(Tensor, Polaris, Parquet, Media)"] --> Transforms["Lazy Transforms\n(Map, Filter, Shuffle, Augment)"]
     Transforms --> Loader["AsyncPrefetchDataLoader\n(Bounded Channel + Pinned Pool)"]
     Loader --> Model["GlacierModel\n(AutogradTape + Optimizers)"]
     Model --> DDP["DdpGradientBucketer\n(Ring AllReduce)"]
     Model --> Telemetry["TfEventWriter & RunLogBridge\n(TFRecord CRC-32C + JSONL)"]
-
-    style Sources fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
-    style Transforms fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style Loader fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
-    style Model fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style DDP fill:#8957e5,stroke:#bc8cff,stroke-width:2px,color:#ffffff
-    style Telemetry fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
 ```
 
 ---
@@ -35,7 +37,16 @@ When `UsePinnedMemory` is active, `PinnedBatchMemoryPool` allocates 64-byte alig
 > **Visual Metaphor:** `PinnedBatchMemoryPool` acts like a reusable tray rack in a factory. Workers place each collated batch onto a fixed unmanaged tray, and the trainer returns the tray to the rack as soon as the step finishes.
 
 ```mermaid
-%%{init: {'theme': 'dark', 'themeVariables': { 'darkMode': true }}}%%
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart TD
     Worker["Background Worker Thread"] -->|1. RentTensor| Pool["PinnedBatchMemoryPool\n(Size-Class Queues)"]
     Pool -->|2. Attach BufferLease| Block["NativeMemoryBlock\n(64B Aligned Unmanaged)"]
@@ -43,13 +54,6 @@ flowchart TD
     Batch -->|4. Enqueue| Channel["Bounded Channel\n(PrefetchCount)"]
     Channel -->|5. Consume & Dispose| Trainer["GlacierModel Training Step"]
     Trainer -->|6. RefCount = 0| Pool
-
-    style Worker fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style Pool fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
-    style Block fill:#238636,stroke:#3fb950,stroke-width:2px,color:#ffffff
-    style Batch fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
-    style Channel fill:#8957e5,stroke:#bc8cff,stroke-width:2px,color:#ffffff
-    style Trainer fill:#1f6feb,stroke:#58a6ff,stroke-width:2px,color:#ffffff
 ```
 
 > [!CAUTION]
@@ -83,7 +87,16 @@ flowchart TD
 `DdpGradientBucketer` traverses parameters (in reverse layer order by default) and packs gradients into contiguous `GradientBucket` buffers bounded by `bucketSizeBytes`. Packing small parameter tensors into one contiguous buffer amortizes ring communication latency across `IDistributedContext.AllReduceAsync`.
 
 ```mermaid
-%%{init: {'theme': 'dark', 'themeVariables': { 'darkMode': true }}}%%
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 sequenceDiagram
     participant R0 as Rank 0 Bucketer
     participant R1 as Rank 1 Bucketer
