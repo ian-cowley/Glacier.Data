@@ -10,7 +10,7 @@
 
   <ItemGroup Condition="'$(_RootPackagesPropsLoaded)' != 'true'">
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
-    <PackageVersion Include="Glacier.Compute" Version="1.2.0" />
+    <PackageVersion Include="Glacier.Compute" Version="1.3.0" />
     <PackageVersion Include="Glacier.Formats" Version="1.0.1" />
     <PackageVersion Include="Glacier.Polaris" Version="1.2.7" />
     <PackageVersion Include="Glacier.Tensor" Version="1.4.0" />
