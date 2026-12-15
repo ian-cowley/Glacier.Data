@@ -1,11 +1,11 @@
 # Glacier.Data Architecture
 
-**DMC:** DMC-GLACIER-DATA-040-001  
+**DMC:** DMC-GLACIER-DATA-040-002  
 **Standard:** Arc42 + C4 + ASD-STE100
 
 ## 1. System Context and Pipeline Flow
 
-`Glacier.Data` connects tabular, tensor, and directory media sources to `Glacier.Tensor` training loops and `Glacier.Compute` distributed collectives. Every hot path targets `.NET 10` `Native AOT` without runtime reflection.
+`Glacier.Data` (`2.0.0`) connects tabular, sharded Parquet, WebDataset tar, tensor, and directory media sources to `Glacier.Tensor 2.0.0` training loops and `Glacier.Compute` distributed collectives. Every hot path targets `.NET 10` `Native AOT` (`IsAotCompatible=true`, `EnableTrimAnalyzer=true`, `EnableAotAnalyzer=true`) without runtime reflection.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {
@@ -19,10 +19,11 @@
   'fontFamily': 'Inter, Segoe UI, sans-serif'
 }}}%%
 flowchart LR
-    Sources["Data Sources\n(Tensor, Polaris, Parquet, Media)"] --> Transforms["Lazy Transforms\n(Map, Filter, Shuffle, Augment)"]
+    Sources["Data Sources\n(Tensor, Polaris, ShardedParquet, WebDataset, ImageCodec/Media)"] --> Transforms["Lazy Transforms\n(Map, Filter, Shuffle, Augment)"]
     Transforms --> Loader["AsyncPrefetchDataLoader\n(Bounded Channel + Pinned Pool)"]
-    Loader --> Model["GlacierModel\n(AutogradTape + Optimizers)"]
-    Model --> DDP["DdpGradientBucketer\n(Ring AllReduce)"]
+    Loader --> Model["GlacierModel\n(AmpContext + GradScaler + CheckpointScope)"]
+    Model --> Dist["DdpGradientBucketer / FsdpShardGroup / ZeroShardedCoordinator"]
+    Model --> Ckpt["DistributedCheckpointer\n(Consolidated & Sharded SafeTensors)"]
     Model --> Telemetry["TfEventWriter & RunLogBridge\n(TFRecord CRC-32C + JSONL)"]
 ```
 
@@ -62,61 +63,31 @@ flowchart TD
 
 ---
 
-## 3. Multi-Worker Prefetch and Shuffling
+## 3. Sharded Streaming & Media Codecs
 
-- **Random-Access Shuffling:** `ShuffledRandomAccessDataset<T>` runs Fisher-Yates index permutations per epoch without materializing samples.
-- **Parallel Collation:** When `NumWorkers > 1` on an `IRandomAccessDataset<TensorSample>`, worker tasks pull disjoint batch slices concurrently.
-- **Cancellation Cleanup:** If a consumer stops early (such as `EarlyStopping`), `AsyncPrefetchDataLoader` cancels background workers and drains unread items from the channel to dispose unmanaged memory.
-
----
-
-## 4. Training Loop and Callbacks (`GlacierModel`)
-
-`GlacierModel` executes forward passes, loss computation, and reverse-mode `AutogradTape` backpropagation inside deterministic `using` scopes. During `Evaluate` and `Predict`, `GlacierModel` skips tape creation and sets `Sequential` to release intermediate activations immediately.
-
-1. Clear parameter gradients through `IOptimizer.ZeroGrad`.
-2. Open `AutogradTape` and watch every tensor in `ILayer.Parameters`.
-3. Run `ILayer.Forward`, compute loss, and call `AutogradTape.Backward`.
-4. If a `DdpGradientBucketer` is bound, synchronize averaged gradients across ranks.
-5. Apply optional L2 gradient clipping and call `IOptimizer.Step`.
+- **Sharded Parquet (`ShardedParquetDataset`):** Streams one `.parquet` shard at a time using `Glacier.Formats.Parquet.ParquetReader` (`2.0.0`) with column projection, `ParquetPredicate` pushdown, `ColumnIndex`/`OffsetIndex` page pruning, and Split Block Bloom Filters. Supports `Zstd`, `Lz4`, `Lz4Raw`, `Snappy`, `Gzip`, `Brotli`, `DataPageV2`, distributed `Rank`/`WorldSize` partitioning, and direct `ToBatchDataset` collation.
+- **WebDataset (`WebDataset`):** Streams POSIX USTAR/PAX `.tar` and `.tar.gz`/`.tgz` archives in a single sequential pass, grouping contiguous entries by sample key prefix into `WebDatasetSample` without extracting files to disk.
+- **Pure C# Image Decoding (`ImageCodec`):** Decodes baseline JPEG (`SOF0`/`SOF1`, `4:4:4`/`4:2:2`/`4:2:0`, grayscale, `DRI`), lossless WebP (`VP8L`), RFC 2083 PNG (`1/2/4/8/16`-bit, Adam7 interlacing, `PLTE`, `tRNS`), BMP, Netpbm, and TGA into normalized `ChannelsFirst` or `ChannelsLast` tensors.
 
 ---
 
-## 5. DDP Gradient Bucketing (`DdpGradientBucketer`)
+## 4. Training Loop, AMP & Gradient Accumulation (`GlacierModel`)
 
-`DdpGradientBucketer` traverses parameters (in reverse layer order by default) and packs gradients into contiguous `GradientBucket` buffers bounded by `bucketSizeBytes`. Packing small parameter tensors into one contiguous buffer amortizes ring communication latency across `IDistributedContext.AllReduceAsync`.
+`GlacierModel` executes forward passes, loss computation, and reverse-mode `AutogradTape` backpropagation inside deterministic `using` scopes. When configured via `TrainingOptions`:
 
-```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {
-  'background': '#0f1014',
-  'primaryColor': '#181a20',
-  'primaryTextColor': '#e5e7eb',
-  'primaryBorderColor': '#06b6d4',
-  'lineColor': '#8b93a3',
-  'secondaryColor': '#131419',
-  'tertiaryColor': '#1e2028',
-  'fontFamily': 'Inter, Segoe UI, sans-serif'
-}}}%%
-sequenceDiagram
-    participant R0 as Rank 0 Bucketer
-    participant R1 as Rank 1 Bucketer
-    participant Ring as DistributedAllReduce (Ring)
+1. Opens `AmpContext` (`Float16` or `BFloat16`) and autocasts batch inputs via `AmpContext.Autocast`.
+2. Optionally wraps forward execution in `CheckpointScope.Run` to recompute activations during backward.
+3. Scales micro-batch losses by `1 / GradientAccumulationSteps` (compensating partial trailing epoch windows cleanly by `GradientAccumulationSteps / microStepsInWindow`) and by `GradScaler.Scale`.
+4. On accumulation boundaries, reduces gradients via `FsdpShardGroup` or `DdpGradientBucketer`, unscales via `GradScaler.Unscale`, applies `MaxGradNorm` / `MaxGradValue` clipping, and executes `GradScaler.Step` + `GradScaler.Update` (skipping updates and backing off `ScaleFactor` on Inf/NaN overflow).
 
-    R0->>R0: Pack gradients into contiguous bucket[0..K]
-    R1->>R1: Pack gradients into contiguous bucket[0..K]
-    par Concurrent Rank Synchronization
-        R0->>Ring: AllReduceAsync(bucket[i], ReductionOp.Average)
-        R1->>Ring: AllReduceAsync(bucket[i], ReductionOp.Average)
-    end
-    Ring-->>R0: Averaged bucket[i]
-    Ring-->>R1: Averaged bucket[i]
-    R0->>R0: Unpack bucket[i] into param.Grad
-    R1->>R1: Unpack bucket[i] into param.Grad
-```
+---
 
-> [!NOTE]
-> Buckets on a single rank execute sequentially because `IRingTransport` shares one ring channel per neighbor pair.
-> Across ranks, `SynchronizeClusterAsync` runs all rank tasks concurrently.
+## 5. DDP, ZeRO/FSDP Sharding & Distributed Checkpointing
+
+- **`DdpGradientBucketer`:** Packs parameter gradients into contiguous `GradientBucket` buffers and synchronizes across ranks via `IDistributedContext.AllReduceAsync`.
+- **`ZeroShardedCoordinator`:** Assigns disjoint parameter tensors to ranks by element-count load balancing so each rank stores optimizer state only for `OwnedParameters`, then runs `SynchronizeGradientsAsync` and `AllGatherParametersAsync`.
+- **`FsdpShardGroup`:** Flattens model parameters into `1 / WorldSize` contiguous shards (`ShardParameters`, `ShardGradients`), exposing `GatherFullParametersAsync`, `ReduceScatterGradientsAsync`, `ClipGlobalGradNormAsync`, and `ReshardParameters`.
+- **`DistributedCheckpointer`:** Atomically writes consolidated (`model.safetensors`) or per-rank sharded (`shard_rank_r_of_N.safetensors`) checkpoints alongside a source-generated `checkpoint.manifest.json` (`CheckpointJsonContext`) separated by `IDistributedContext` barriers.
 
 ---
 

@@ -7,13 +7,15 @@
     <LangVersion>preview</LangVersion>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CS1591;CS8981</NoWarn>
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Data</PackageId>
-    <Version>1.1.0-preview.1</Version>
-    <PackageReleaseNotes>v1.1.0-preview.1: Added zero-allocation TensorDataset fast-path batch collation (eliminating per-sample Tensor/CAS refcount overhead), self-contained SSE4.2/ARM64 Castagnoli CRC-32C in TfEventWriter, and updated Glacier.Tensor 1.4.0 / Glacier.Compute 1.2.0 alignment.</PackageReleaseNotes>
+    <Version>2.0.0</Version>
+    <PackageReleaseNotes>v2.0.0: Added ShardedParquetDataset (Glacier.Formats 2.0.0 column projection, ParquetPredicate, ColumnIndex/OffsetIndex, Bloom pruning, Zstd/LZ4/DataPageV2) and Apache Arrow IPC v2 ingestion; WebDataset tar/tar.gz streaming; pure C# JPEG (SOF0), WebP (VP8L), and full RFC 2083 PNG (1/2/4/8/16-bit, Adam7, tRNS) decoding; AMP FP16/BF16 with GradScaler dynamic loss scaling, gradient accumulation, gradient value/norm clipping, and CheckpointScope activation checkpointing in GlacierModel; DistributedCheckpointer (consolidated &amp; sharded SafeTensors + JSON manifest); and ZeroShardedCoordinator / FsdpShardGroup helpers.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# .NET 10 Native AOT data pipeline, Keras-style model training loop, DDP gradient bucketer, and TensorBoard .tfevents / JSONL telemetry bridge for the Glacier ecosystem.</Description>

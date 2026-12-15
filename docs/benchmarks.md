@@ -5,8 +5,8 @@ All measurements below come from physical hardware execution using `Glacier.Data
 ## Test Environment
 
 - **CPU:** AMD Ryzen AI 9 HX 370 (12 cores / 24 threads, Zen 5, AVX-512)
-- **OS:** Windows 11 (`10.0.26300.9974`)
-- **Runtime:** `.NET 10.0.15` (`.NET SDK 11.0.100`, X64 RyuJIT `x86-64-v4`)
+- **OS:** Windows 11 (`10.0.26300.10253`)
+- **Runtime:** `.NET 10.0.16` (`.NET SDK 11.0.101`, X64 RyuJIT `x86-64-v4`)
 
 ## Reproduce Locally
 
@@ -16,7 +16,20 @@ dotnet run --project benchmarks/Glacier.Data.Benchmarks/Glacier.Data.Benchmarks.
 
 ---
 
-## 1. Asynchronous Prefetch DataLoader (`DataLoaderBenchmarks`)
+## 1. v2.0.0 Sharded Streaming, Image Codecs & FSDP Collectives (`V2PipelineBenchmarks`)
+
+Measured on `.NET 10.0.16` (`X64 RyuJIT x86-64-v4`):
+
+| Method | Mean | StdDev | Allocated |
+| :--- | ---: | ---: | ---: |
+| `ShardedParquet Zstd V2 Batch Stream (2048 rows)` | **`326.58 us`** | `11.00 us` | `67.72 KB` |
+| `WebDataset Tar + VP8L WebP Decode (32 samples)` | **`258.26 us`** | `17.33 us` | `254.08 KB` |
+| `ImageCodec VP8L WebP Decode (16x16)` | **`944.2 ns`** | `1.13 ns` | `2.59 KB` |
+| `FsdpShardGroup ReduceScatter + AllGather (2 Ranks, 131K params)` | **`280.77 us`** | `14.12 us` | `2.46 KB` |
+
+---
+
+## 2. Asynchronous Prefetch DataLoader (`DataLoaderBenchmarks`)
 
 Each run streams `2,048` samples of `[128]` `float` features (`BatchSize = 64`, `PrefetchCount = 4`) through `AsyncPrefetchDataLoader`.
 
@@ -36,7 +49,7 @@ Adding `TensorDataset.TryCollateContiguousBatch` and `TryCollateBatch` removed p
 
 ---
 
-## 2. DDP Gradient Bucketer Ring AllReduce (`DdpBenchmarks`)
+## 3. DDP Gradient Bucketer Ring AllReduce (`DdpBenchmarks`)
 
 Each run packs and synchronizes gradients for a 2-layer `Sequential` (`Linear(256, 256)` + `Linear(256, 256)`, `131,584` parameters) using `256 KB` buckets over `InMemoryRingTransport`.
 
@@ -47,7 +60,7 @@ Each run packs and synchronizes gradients for a 2-layer `Sequential` (`Linear(25
 
 ---
 
-## 3. TensorBoard `.tfevents` Writer (`TelemetryBenchmarks`)
+## 4. TensorBoard `.tfevents` Writer (`TelemetryBenchmarks`)
 
 Each run encodes `tensorflow.Event` Protobuf payloads and computes hardware-accelerated Castagnoli masked CRC-32C checksums (`TfEventWriter.ComputeMaskedCrc32c`).
 
