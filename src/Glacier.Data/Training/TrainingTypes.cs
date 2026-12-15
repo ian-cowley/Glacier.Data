@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Glacier.Compute;
+using Glacier.Data.Distributed;
+using Glacier.Tensor.Autograd;
 using Glacier.Tensor.Core;
 using Glacier.Tensor.Optimizers;
 
@@ -323,6 +326,9 @@ public sealed class EpochMetrics
     public float LearningRate { get; init; }
     public TimeSpan Duration { get; init; }
     public IReadOnlyDictionary<string, float> Metrics { get; init; } = new Dictionary<string, float>();
+    public int OptimizerSteps { get; init; }
+    public int SkippedOverflowSteps { get; init; }
+    public float? LossScale { get; init; }
 }
 
 /// <summary>
@@ -335,8 +341,53 @@ public sealed class TrainingHistory
     public IReadOnlyList<EpochMetrics> Epochs => _epochs;
     public bool StoppedEarly { get; internal set; }
     public int BestEpoch { get; internal set; }
+    public int TotalOverflowStepsSkipped { get; internal set; }
 
     internal void Add(EpochMetrics epoch) => _epochs.Add(epoch);
+}
+
+/// <summary>
+/// Extended training options for <see cref="GlacierModel.Compile(IOptimizer, LossKind, TrainingOptions, IEnumerable{IMetric}?)"/>
+/// supporting AMP <c>FP16</c>/<c>BF16</c> mixed precision, <see cref="GradScaler"/> dynamic loss scaling,
+/// gradient accumulation, norm/value gradient clipping, activation checkpointing, DDP, and FSDP sharding.
+/// </summary>
+public sealed class TrainingOptions
+{
+    /// <summary>Gets or sets the automatic mixed precision compute mode (default <see cref="AmpDType.Float32"/>).</summary>
+    public AmpDType MixedPrecision { get; set; } = AmpDType.Float32;
+
+    /// <summary>Gets or sets an optional <see cref="Glacier.Tensor.Autograd.GradScaler"/>; when null and <see cref="MixedPrecision"/> is <see cref="AmpDType.Float16"/>, a default dynamic scaler is created.</summary>
+    public GradScaler? GradScaler { get; set; }
+
+    /// <summary>Gets or sets whether to auto-create a <see cref="Glacier.Tensor.Autograd.GradScaler"/> for <see cref="AmpDType.Float16"/> when <see cref="GradScaler"/> is null (default <c>true</c>).</summary>
+    public bool AutoGradScalerForFloat16 { get; set; } = true;
+
+    /// <summary>Gets or sets the number of micro-batches accumulated before each optimizer step (default <c>1</c>).</summary>
+    public int GradientAccumulationSteps { get; set; } = 1;
+
+    /// <summary>Gets or sets optional global L2 gradient norm clipping threshold.</summary>
+    public float? MaxGradNorm { get; set; }
+
+    /// <summary>Gets or sets optional elementwise gradient value clipping threshold (<c>[-MaxGradValue, +MaxGradValue]</c>).</summary>
+    public float? MaxGradValue { get; set; }
+
+    /// <summary>Gets or sets whether forward execution uses <see cref="CheckpointScope"/> activation checkpointing during training.</summary>
+    public bool UseActivationCheckpointing { get; set; }
+
+    /// <summary>Gets or sets an optional explicit learning rate setter callback.</summary>
+    public Action<float>? LearningRateSetter { get; set; }
+
+    /// <summary>Gets or sets an optional explicit learning rate getter callback.</summary>
+    public Func<float>? LearningRateGetter { get; set; }
+
+    /// <summary>Gets or sets an optional DDP gradient bucketer for multi-rank synchronization.</summary>
+    public DdpGradientBucketer? DdpBucketer { get; set; }
+
+    /// <summary>Gets or sets an optional distributed collective context for DDP or FSDP.</summary>
+    public IDistributedContext? DistributedContext { get; set; }
+
+    /// <summary>Gets or sets an optional <see cref="FsdpShardGroup"/> for sharded optimizer training.</summary>
+    public FsdpShardGroup? FsdpShards { get; set; }
 }
 
 /// <summary>

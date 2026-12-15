@@ -1,6 +1,6 @@
 # Tutorial 01: Getting Started with Glacier.Data
 
-This tutorial walks through wrapping tensors in a `TensorDataset`, streaming pinned batches with `AsyncPrefetchDataLoader`, training a `GlacierModel`, and recording TensorBoard `.tfevents` telemetry.
+This tutorial walks through wrapping tensors in a `TensorDataset`, streaming pinned batches with `AsyncPrefetchDataLoader`, training an AMP-enabled `GlacierModel`, and recording TensorBoard `.tfevents` telemetry.
 
 ## Prerequisites
 
@@ -11,7 +11,7 @@ This tutorial walks through wrapping tensors in a `TensorDataset`, streaming pin
 ```bash
 dotnet new console -n DataQuickstart
 cd DataQuickstart
-dotnet add package Glacier.Data --prerelease
+dotnet add package Glacier.Data
 ```
 
 If working inside a local repository clone:
@@ -45,13 +45,14 @@ using var loader = new AsyncPrefetchDataLoader(dataset, new DataLoaderOptions
 }, pool);
 ```
 
-## Step 3: Train a Model and Log Telemetry
+## Step 3: Train a Model with AMP & Telemetry
 
-Compile a `GlacierModel`, attach `EarlyStopping`, `ProgressCallback`, and `TensorBoardCallback`, and run `Fit`:
+Compile a `GlacierModel` with `TrainingOptions`, attach `TensorBoardCallback` and `ProgressCallback`, and run `Fit`:
 
 ```csharp
 using Glacier.Data.Telemetry;
 using Glacier.Data.Training;
+using Glacier.Tensor.Autograd;
 using Glacier.Tensor.Layers;
 using Glacier.Tensor.Optimizers;
 
@@ -59,7 +60,12 @@ using var net = new Sequential(new Linear(8, 16, seed: 1), new Linear(16, 2, see
 using var optimizer = new AdamW(net.Parameters, lr: 0.05f);
 using var model = new GlacierModel(net);
 
-model.Compile(optimizer, LossKind.CrossEntropy, metrics: [GlacierMetrics.Accuracy()]);
+model.Compile(optimizer, LossKind.CrossEntropy, new TrainingOptions
+{
+    MixedPrecision = AmpDType.BFloat16,
+    GradientAccumulationSteps = 2,
+    MaxGradNorm = 1.0f
+}, metrics: [GlacierMetrics.Accuracy()]);
 
 var history = model.Fit(loader, epochs: 10, callbacks:
 [
@@ -67,13 +73,13 @@ var history = model.Fit(loader, epochs: 10, callbacks:
     new ProgressCallback()
 ]);
 
-Console.WriteLine($"Final epoch loss: {history.Losses[^1]:F4}");
+Console.WriteLine($"Final epoch loss: {history.Epochs[^1].TrainLoss:F4}");
 ```
 
 Run `dotnet run -c Release`. You will find a CRC-32C-verified `.tfevents` file under `./runs/quickstart`.
 
 ## Next Steps
 
-- Read the [User Manual](../manual.md) for `PolarisDataFrameDataset`, `DirectoryMediaDataset`, and `DdpGradientBucketer`.
-- Inspect [Architecture](../architecture.md) for unmanaged staging lifetimes and Ring AllReduce synchronization.
-- Review [Benchmarks](../benchmarks.md) for `AsyncPrefetchDataLoader` contention findings and multi-worker scaling.
+- Read the [User Manual](../manual.md) for `ShardedParquetDataset`, `WebDataset`, `DirectoryMediaDataset` (JPEG/WebP/PNG), `FsdpShardGroup`, and `DistributedCheckpointer`.
+- Inspect [Architecture](../architecture.md) for unmanaged staging lifetimes, FSDP/DDP collectives, and TFRecord binary framing.
+- Review [Benchmarks](../benchmarks.md) for multi-worker `AsyncPrefetchDataLoader` and `v2.0.0` streaming performance.

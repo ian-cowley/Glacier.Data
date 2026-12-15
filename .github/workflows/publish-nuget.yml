@@ -62,7 +62,7 @@ jobs:
           dotnet build tests/Glacier.Data.Tests/Glacier.Data.Tests.csproj --configuration Release --no-restore -p:UseLocalProjectReferences=false
 
       - name: Run tests
-        run: dotnet test tests/Glacier.Data.Tests/Glacier.Data.Tests.csproj --configuration Release --no-restore --no-build -p:UseLocalProjectReferences=false --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s
+        run: dotnet test tests/Glacier.Data.Tests/Glacier.Data.Tests.csproj --configuration Release --no-restore --no-build -p:UseLocalProjectReferences=false --filter "Hardware!=Gpu" --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s
 
       - name: Pack
         run: dotnet pack src/Glacier.Data/Glacier.Data.csproj --configuration Release --no-build -p:UseLocalProjectReferences=false --output packages

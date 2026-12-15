@@ -28,6 +28,9 @@ public sealed class CallbackContext
     public float? ValidationLoss { get; internal set; }
     public float LastBatchLoss { get; internal set; }
     public TimeSpan EpochDuration { get; internal set; }
+    public int OptimizerSteps { get; internal set; }
+    public int SkippedOverflowSteps { get; internal set; }
+    public float? LossScale { get; internal set; }
     public Dictionary<string, float> Metrics { get; } = new(StringComparer.Ordinal);
     public bool StopRequested { get; set; }
 

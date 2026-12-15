@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Formats.Arrow;
+using Glacier.Formats.Parquet;
 using Glacier.Polaris;
 using Glacier.Polaris.IO;
 using Glacier.Tensor.Core;
@@ -195,7 +196,7 @@ public sealed class PolarisDataFrameDataset : IRandomAccessDataset<TensorSample>
     }
 
     /// <summary>
-    /// Asynchronously ingests a Parquet file row-group-by-row-group using <see cref="ParquetReader"/>.
+    /// Asynchronously ingests a Parquet file row-group-by-row-group using <see cref="Glacier.Polaris.IO.ParquetReader"/>.
     /// </summary>
     public static async Task<PolarisDataFrameDataset> FromParquetAsync(
         string filePath,
@@ -211,7 +212,7 @@ public sealed class PolarisDataFrameDataset : IRandomAccessDataset<TensorSample>
             ? featureColumns.Concat(labelColumns).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
             : featureColumns;
 
-        var reader = new ParquetReader(filePath, projectedCols);
+        var reader = new Glacier.Polaris.IO.ParquetReader(filePath, projectedCols);
         var frames = new List<DataFrame>();
         try
         {
@@ -229,7 +230,7 @@ public sealed class PolarisDataFrameDataset : IRandomAccessDataset<TensorSample>
     }
 
     /// <summary>
-    /// Synchronously ingests a Parquet file using <see cref="ParquetReader"/>.
+    /// Synchronously ingests a Parquet file using <see cref="Glacier.Polaris.IO.ParquetReader"/>.
     /// </summary>
     public static PolarisDataFrameDataset FromParquet(
         string filePath,
@@ -253,6 +254,80 @@ public sealed class PolarisDataFrameDataset : IRandomAccessDataset<TensorSample>
     {
         var batch = Glacier.Formats.Parquet.ParquetReader.ReadBytes(parquetBytes);
         return FromArrowBatches([batch], featureColumns, labelColumns, nullFillValue);
+    }
+
+    /// <summary>
+    /// Creates a dataset from a Parquet file using <c>Glacier.Formats.Parquet.ParquetReader</c>
+    /// with column projection and optional predicate / page-index / Bloom-filter pruning.
+    /// </summary>
+    public static PolarisDataFrameDataset FromParquet(
+        string filePath,
+        string[] featureColumns,
+        string[]? labelColumns,
+        ParquetPredicate? predicate,
+        float? nullFillValue = null,
+        bool usePageIndex = true,
+        bool useBloomFilters = true)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(filePath);
+        ArgumentNullException.ThrowIfNull(featureColumns);
+
+        string[] projectedCols = labelColumns is { Length: > 0 }
+            ? featureColumns.Concat(labelColumns).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            : featureColumns;
+
+        var readOptions = new ParquetReadOptions
+        {
+            Columns = projectedCols,
+            Predicate = predicate,
+            UsePageIndex = usePageIndex,
+            UseBloomFilters = useBloomFilters
+        };
+        var batch = Glacier.Formats.Parquet.ParquetReader.ReadFile(filePath, readOptions);
+        return FromArrowBatches([batch], featureColumns, labelColumns, nullFillValue);
+    }
+
+    /// <summary>
+    /// Creates a dataset from an in-memory Parquet payload using <c>Glacier.Formats.Parquet.ParquetReader</c>
+    /// with optional projection and predicate pruning.
+    /// </summary>
+    public static PolarisDataFrameDataset FromParquetBytes(
+        ReadOnlyMemory<byte> parquetBytes,
+        string[] featureColumns,
+        string[]? labelColumns,
+        ParquetReadOptions? readOptions,
+        float? nullFillValue = null)
+    {
+        var batch = Glacier.Formats.Parquet.ParquetReader.ReadBytes(parquetBytes, readOptions);
+        return FromArrowBatches([batch], featureColumns, labelColumns, nullFillValue);
+    }
+
+    /// <summary>
+    /// Creates a dataset from a standard Apache Arrow FlatBuffers IPC stream or <c>ARROW1</c> file
+    /// (supporting <c>LZ4_FRAME</c> / <c>ZSTD</c> <c>BodyCompression</c>).
+    /// </summary>
+    public static PolarisDataFrameDataset FromApacheArrowIpc(
+        string filePath,
+        string[] featureColumns,
+        string[]? labelColumns = null,
+        float? nullFillValue = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(filePath);
+        var batches = ApacheArrowIpcReader.ReadFile(filePath);
+        return FromArrowBatches(batches, featureColumns, labelColumns, nullFillValue);
+    }
+
+    /// <summary>
+    /// Creates a dataset from an in-memory Apache Arrow FlatBuffers IPC stream or <c>ARROW1</c> file payload.
+    /// </summary>
+    public static PolarisDataFrameDataset FromApacheArrowIpcBytes(
+        ReadOnlyMemory<byte> ipcBytes,
+        string[] featureColumns,
+        string[]? labelColumns = null,
+        float? nullFillValue = null)
+    {
+        var batches = ApacheArrowIpcReader.ReadBytes(ipcBytes);
+        return FromArrowBatches(batches, featureColumns, labelColumns, nullFillValue);
     }
 
     /// <inheritdoc/>

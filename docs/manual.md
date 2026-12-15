@@ -2,7 +2,7 @@
 
 ## 1. Install and Requirements
 
-`Glacier.Data` targets `.NET 10.0` (`IsAotCompatible=true`, `TreatWarningsAsErrors=true`) and depends on `Glacier.Tensor`, `Glacier.Compute`, `Glacier.Polaris`, and `Glacier.Formats`.
+`Glacier.Data` (`2.0.0`) targets `.NET 10.0` (`IsAotCompatible=true`, `EnableTrimAnalyzer=true`, `EnableAotAnalyzer=true`, `TreatWarningsAsErrors=true`) and depends on `Glacier.Tensor 2.0.0`, `Glacier.Formats 2.0.0`, `Glacier.Compute 1.3.0`, and `Glacier.Polaris 1.2.7`.
 
 ```bash
 dotnet add package Glacier.Data
@@ -42,64 +42,60 @@ await foreach (var batch in loader.ReadAllAsync())
 }
 ```
 
-### From Polaris DataFrames, Columnar IPC, and Parquet
+### From Polaris DataFrames, Arrow IPC v2, and Sharded Parquet
 
-Use `PolarisDataFrameDataset` to load tabular columns directly into `TensorSample` batches.
-
-```csharp
-using Glacier.Data;
-using Glacier.Polaris;
-using Glacier.Polaris.Data;
-
-using var df = new DataFrame([
-    new Float32Series("x0", [0.1f, 0.2f, 0.3f, 0.4f]),
-    new Float32Series("x1", [1.1f, 1.2f, 1.3f, 1.4f]),
-    new Int32Series("label", [0, 1, 1, 0])
-]);
-
-using var ds = PolarisDataFrameDataset.FromDataFrame(
-    df,
-    featureColumns: ["x0", "x1"],
-    labelColumns: ["label"],
-    nullFillValue: 0.0f);
-
-// Or load from Parquet and Glacier Compact Columnar IPC files:
-// using var pq = await PolarisDataFrameDataset.FromParquetAsync("train.parquet", ["x0", "x1"], ["label"]);
-// using var ipc = PolarisDataFrameDataset.FromArrowIpc("train.arrow", ["x0", "x1"], ["label"]);
-```
-
-### From Image and Audio Directories
-
-`DirectoryMediaDataset` reads `.png`, `.bmp`, `.ppm`, `.pgm`, `.tga`, and `.wav` files in pure C# without external native libraries. Subdirectory names map to sorted class indices automatically.
+Use `PolarisDataFrameDataset` for in-memory or single-file tabular datasets (including Apache Arrow FlatBuffers `ARROW1` / Zstd / LZ4_FRAME streams and Parquet predicate pushdown), or `ShardedParquetDataset` for multi-shard streaming across distributed ranks:
 
 ```csharp
 using Glacier.Data;
+using Glacier.Formats.Parquet;
 
-var media = new DirectoryMediaDataset("datasets/images", new DirectoryMediaOptions
+var sharded = ShardedParquetDataset.FromDirectory("datasets/parquet_shards", new ShardedParquetOptions
 {
-    Kind = MediaKind.Image,
-    TargetWidth = 64,
-    TargetHeight = 64,
-    NormalizePixels = true,
-    ChannelLayout = ImageChannelLayout.ChannelsFirst
+    FeatureColumns = ["x0", "x1"],
+    LabelColumns = ["label"],
+    Predicate = ParquetPredicate.Gte("split_id", ParquetValue.FromInt32(10)),
+    UsePageIndex = true,
+    UseBloomFilters = true,
+    ShuffleShards = true,
+    Seed = 42,
+    Rank = 0,
+    WorldSize = 2
 });
 
-var pipeline = media
-    .Augment(TensorAugmentations.Compose(
-        TensorAugmentations.RandomHorizontalFlip(0.5f),
-        TensorAugmentations.GaussianNoise(0.02f, 0.0f, 1.0f)), seed: 7)
-    .Shuffle(seed: 7)
+using var pool = new PinnedBatchMemoryPool();
+using var loader = new AsyncPrefetchDataLoader(sharded.ToBatchDataset(batchSize: 64, stagingPool: pool));
+```
+
+### From WebDataset Tar Shards and Image/Audio Directories
+
+`WebDataset` streams `.tar`, `.tar.gz`, and `.tgz` shards without disk extraction, while `DirectoryMediaDataset` reads `.jpg`, `.jpeg`, `.webp`, `.png`, `.bmp`, `.ppm`, `.pgm`, `.tga`, and `.wav` files in pure C#:
+
+```csharp
+using Glacier.Data;
+
+var wds = WebDataset.FromDirectory("datasets/wds_shards", new WebDatasetOptions
+{
+    ShuffleShards = true,
+    ShuffleBufferSize = 1024,
+    Seed = 7
+});
+
+var imagePipeline = wds
+    .DecodeImages(targetWidth: 64, targetHeight: 64, normalizePixels: true)
+    .Augment(TensorAugmentations.RandomHorizontalFlip(0.5f), seed: 7)
     .Batch(32, dropLast: true);
 ```
 
 ---
 
-## 3. Train Models with `GlacierModel`
+## 3. Train Models with AMP, GradScaler, Accumulation & Checkpointing (`GlacierModel`)
 
-`GlacierModel` wraps any `ILayer` (including `Sequential` and `Linear`) with Keras-style `Compile`, `Fit`, `Evaluate`, and `Predict`.
+`GlacierModel` supports `v1.x` `Compile` calls as well as `TrainingOptions` for `AmpDType.Float16` / `AmpDType.BFloat16`, `GradScaler`, `GradientAccumulationSteps`, `MaxGradNorm` / `MaxGradValue`, and `UseActivationCheckpointing`:
 
 ```csharp
 using Glacier.Data.Training;
+using Glacier.Tensor.Autograd;
 using Glacier.Tensor.Layers;
 using Glacier.Tensor.Optimizers;
 
@@ -110,54 +106,53 @@ using var net = new Sequential(
 
 using var optimizer = new AdamW(net.Parameters, lr: 0.02f);
 using var model = new GlacierModel(net);
-model.Compile(optimizer, LossKind.CrossEntropy, metrics: [GlacierMetrics.Accuracy()]);
 
-var callbacks = new ITrainingCallback[]
+model.Compile(optimizer, LossKind.CrossEntropy, new TrainingOptions
 {
-    LearningRateScheduler.WarmupCosine(maxLr: 0.03f, warmupEpochs: 3, totalEpochs: 30, minLr: 1e-4f),
-    new EarlyStopping(monitor: "val_loss", patience: 5, restoreBestWeights: true),
-    new ModelCheckpoint("checkpoints/best.gckpt", monitor: "val_loss", saveBestOnly: true),
-    new ProgressCallback(),
-    new TensorBoardCallback("runs/exp01", logHistograms: true, jsonlPath: "runs/exp01/metrics.jsonl")
-};
+    MixedPrecision = AmpDType.Float16,
+    GradScaler = new GradScaler(initScale: 4096f),
+    GradientAccumulationSteps = 4,
+    MaxGradNorm = 1.0f,
+    UseActivationCheckpointing = true
+}, metrics: [GlacierMetrics.Accuracy()]);
 
-var history = model.Fit(trainLoader, epochs: 30, validationLoader: valLoader, callbacks: callbacks);
-var eval = model.Evaluate(valLoader);
+var history = model.Fit(trainLoader, epochs: 20, validationLoader: valLoader);
 ```
-
-> [!NOTE]
-> `Glacier.Tensor.Optimizers.SGD` exposes a read-only `LearningRate` property.
-> Use `AdamW`, `MutableSgdOptimizer`, or pass a `learningRateSetter` delegate to `Compile` when using `LearningRateScheduler`.
 
 ---
 
-## 4. Synchronize Gradients Across Ranks (`DdpGradientBucketer`)
+## 4. DDP, ZeRO/FSDP Sharding & Distributed Checkpointing
 
-Use `DdpGradientBucketer` to synchronize `ILayer` or `AutogradTape`-watched gradients over `InMemoryRingTransport` or `RingSocketTransport`.
+- **DDP Gradient Bucketing (`DdpGradientBucketer`):** Synchronize gradients across ranks via `InMemoryRingTransport` or `RingSocketTransport`.
+- **ZeRO Stage-1/2 (`ZeroShardedCoordinator`) & FSDP (`FsdpShardGroup`):** Partition parameter and optimizer state across ranks:
 
 ```csharp
 using Glacier.Compute;
 using Glacier.Compute.Distrib;
 using Glacier.Data.Distributed;
+using Glacier.Data.Training;
+using Glacier.Tensor.Optimizers;
 
-var contexts = DistributedAllReduce.CreateLocalCluster(worldSize: 4);
-var bucketers = new DdpGradientBucketer[4];
+var contexts = DistributedAllReduce.CreateLocalCluster(worldSize: 2);
+using var fsdp0 = new FsdpShardGroup(model0, rank: 0, worldSize: 2);
+using var shardOpt0 = new AdamW([fsdp0.ShardParameters], lr: 0.02f);
 
-for (int rank = 0; rank < 4; rank++)
+using var trainer0 = new GlacierModel(model0);
+trainer0.Compile(shardOpt0, LossKind.CrossEntropy, new TrainingOptions
 {
-    bucketers[rank] = new DdpGradientBucketer(rankModels[rank], bucketSizeBytes: 25 * 1024 * 1024);
-}
-
-await DdpGradientBucketer.SynchronizeClusterAsync(bucketers, contexts, ReductionOp.Average);
+    MaxGradNorm = 1.0f,
+    FsdpShards = fsdp0,
+    DistributedContext = contexts[0]
+});
 ```
 
-To plug DDP directly into `GlacierModel.FitAsync`, pass `ddpBucketer` and `distributedContext` to `GlacierModel.Compile`.
+- **Distributed Checkpointing (`DistributedCheckpointer`):** Save and load rank-0 consolidated SafeTensors checkpoints (`SaveConsolidatedAsync` / `LoadConsolidated`) or per-rank sharded checkpoints (`SaveShardedAsync` / `LoadShardedAsync`, `SaveZeroShardedAsync` / `LoadZeroShardedAsync`) with atomic temp-file swaps and source-generated `checkpoint.manifest.json`.
 
 ---
 
 ## 5. Log to TensorBoard and `Glacier.Plot`
 
-`TfEventWriter` writes standard `.tfevents` binary files, while `GlacierRunLogBridge` writes JSONL and exports `Tensor<float>` series for `Glacier.Plot` and `Glacier.Showcase`.
+`TfEventWriter` writes standard `.tfevents` binary files, while `GlacierRunLogBridge` writes JSONL and exports `Tensor<float>` series for `Glacier.Plot`:
 
 ```csharp
 using Glacier.Data.Telemetry;
@@ -168,7 +163,6 @@ using var runLog = new GlacierRunLogBridge("runs/exp01/metrics.jsonl", tfWriter)
 runLog.LogScalar("train/loss", 0.42f, step: 1, epoch: 0);
 runLog.LogHistogram("weights/fc1", layer.Weight, step: 1, epoch: 0);
 
-// Export structured series for Glacier.Plot:
 var lossSeries = runLog.GetSeries("train/loss")!;
 using var lossTensor = lossSeries.ToValuesTensor();
 ```
