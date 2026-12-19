@@ -185,13 +185,22 @@ public static class ImageCodec
             throw new InvalidDataException("Invalid BMP header.");
 
         int pixelOffset = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(10, 4));
+        if (pixelOffset < 54 || pixelOffset >= data.Length)
+            throw new InvalidDataException($"Invalid BMP pixel offset: {pixelOffset}.");
+
         int dibSize = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(14, 4));
         if (dibSize < 40)
             throw new NotSupportedException($"Unsupported BMP DIB header size: {dibSize}.");
 
         int width = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(18, 4));
         int rawHeight = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(22, 4));
+        if (width <= 0 || rawHeight == 0 || rawHeight == int.MinValue)
+            throw new InvalidDataException($"Invalid BMP dimensions: {width}x{rawHeight}.");
+
         int height = Math.Abs(rawHeight);
+        if ((long)width * height > MaxImagePixels)
+            throw new InvalidDataException($"BMP dimensions {width}x{height} exceed maximum allowed pixel count ({MaxImagePixels}).");
+
         bool topDown = rawHeight < 0;
         ushort bpp = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(28, 2));
         int compression = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(30, 4));
@@ -207,8 +216,16 @@ public static class ImageCodec
         };
 
         int srcBytesPerPixel = bpp / 8;
-        int stride = ((width * srcBytesPerPixel + 3) / 4) * 4;
-        byte[] pixels = new byte[checked(width * height * channels)];
+        long strideLong = (((long)width * srcBytesPerPixel + 3) / 4) * 4;
+        long requiredBytes = strideLong * height;
+        if (requiredBytes > data.Length - pixelOffset)
+            throw new InvalidDataException($"Truncated BMP pixel payload: need {requiredBytes} bytes at offset {pixelOffset}, have {data.Length - pixelOffset}.");
+
+        int stride = checked((int)strideLong);
+        long dstTotal = (long)width * height * channels;
+        if (dstTotal > int.MaxValue)
+            throw new InvalidDataException($"BMP output buffer size {dstTotal} exceeds limit.");
+        byte[] pixels = new byte[(int)dstTotal];
 
         for (int y = 0; y < height; y++)
         {
@@ -249,6 +266,9 @@ public static class ImageCodec
         string magic = ReadNetpbmToken(data, ref pos);
         int width = int.Parse(ReadNetpbmToken(data, ref pos), CultureInfo.InvariantCulture);
         int height = int.Parse(ReadNetpbmToken(data, ref pos), CultureInfo.InvariantCulture);
+        if (width <= 0 || height <= 0 || (long)width * height > MaxImagePixels)
+            throw new InvalidDataException($"Invalid Netpbm dimensions {width}x{height} (limit: {MaxImagePixels} pixels).");
+
         int maxVal = int.Parse(ReadNetpbmToken(data, ref pos), CultureInfo.InvariantCulture);
         if (maxVal <= 0 || maxVal > 255)
             throw new NotSupportedException($"Unsupported Netpbm maxVal: {maxVal}.");
@@ -256,7 +276,10 @@ public static class ImageCodec
         int channels = (magic == "P2" || magic == "P5")
             ? 1
             : (magic == "P3" || magic == "P6" ? 3 : throw new NotSupportedException($"Unsupported Netpbm format: {magic}."));
-        int total = checked(width * height * channels);
+        long totalLong = (long)width * height * channels;
+        if (totalLong > int.MaxValue)
+            throw new InvalidDataException($"Netpbm output buffer size {totalLong} exceeds limit.");
+        int total = (int)totalLong;
         byte[] pixels = new byte[total];
 
         if (magic is "P5" or "P6")
@@ -1031,6 +1054,8 @@ public static class ImageCodec
         public int ReadSignedBits(int count)
         {
             if (count == 0) return 0;
+            if (count < 0 || count > 24)
+                throw new InvalidDataException($"Invalid JPEG bit count: {count}.");
             int val = ReadBits(count);
             if (val < (1 << (count - 1)))
                 val += (-1 << count) + 1;
@@ -1378,6 +1403,8 @@ public static class ImageCodec
     {
         block.Clear();
         int dcCat = dcTable.Decode(reader);
+        if (dcCat < 0 || dcCat > 16)
+            throw new InvalidDataException($"Invalid JPEG DC category: {dcCat}.");
         int dcDelta = reader.ReadSignedBits(dcCat);
         int dc = comp.PreviousDc + dcDelta;
         comp.PreviousDc = dc;
@@ -1623,6 +1650,14 @@ public static class ImageCodec
             }
             if (used <= 1) return CreateSingle(singleSym);
 
+            int codeSpaceUsed = 0;
+            for (int len = 1; len <= 15; len++)
+            {
+                codeSpaceUsed += blCount[len] << (15 - len);
+                if (codeSpaceUsed > (1 << 15))
+                    throw new InvalidDataException("Oversubscribed VP8L Huffman tree.");
+            }
+
             Span<int> offsets = stackalloc int[16];
             int total = 0;
             for (int len = 1; len <= 15; len++) { offsets[len] = total; total += blCount[len]; }
@@ -1712,9 +1747,16 @@ public static class ImageCodec
         var transforms = new List<Vp8lTransform>(4);
         int currentWidth = width;
 
+        int seenTransformMask = 0;
+        int transformCount = 0;
         while (reader.ReadBits(1) == 1)
         {
+            if (++transformCount > 4)
+                throw new InvalidDataException("VP8L stream exceeds maximum of 4 transforms.");
             int trType = reader.ReadBits(2);
+            if ((seenTransformMask & (1 << trType)) != 0)
+                throw new InvalidDataException($"Duplicate VP8L transform type {trType}.");
+            seenTransformMask |= 1 << trType;
             switch (trType)
             {
                 case 0:
@@ -1801,6 +1843,9 @@ public static class ImageCodec
                 if (g > maxG) maxG = g;
             }
             numGroups = maxG + 1;
+            const int MaxVp8lHuffmanGroups = 1024;
+            if (numGroups > MaxVp8lHuffmanGroups)
+                throw new InvalidDataException($"VP8L Huffman group count {numGroups} exceeds limit ({MaxVp8lHuffmanGroups}).");
         }
 
         int greenAlpha = Vp8lNumLiteralCodes + Vp8lNumLengthCodes + (cache?.Length ?? 0);

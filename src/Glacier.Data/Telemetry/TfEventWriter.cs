@@ -592,6 +592,8 @@ public sealed class TfEventRecord
 /// </summary>
 public static class TfEventReader
 {
+    public const ulong MaxRecordBytes = 64UL * 1024 * 1024;
+
     /// <summary>
     /// Reads and validates every TFRecord + Event protobuf frame from a <c>.tfevents</c> file.
     /// Throws <see cref="InvalidDataException"/> on any masked CRC-32C mismatch or framing error.
@@ -625,11 +627,17 @@ public static class TfEventReader
             if (expectedLenCrc != actualLenCrc)
                 throw new InvalidDataException($"TFRecord length CRC-32C mismatch: expected 0x{expectedLenCrc:X8}, got 0x{actualLenCrc:X8}.");
 
-            if (length > int.MaxValue)
-                throw new InvalidDataException($"TFRecord payload length {length} exceeds maximum supported size.");
+            if (length > MaxRecordBytes)
+                throw new InvalidDataException($"TFRecord payload length {length} exceeds maximum supported size ({MaxRecordBytes} bytes).");
 
-            byte[] payload = new byte[(int)length];
-            stream.ReadExactly(payload);
+            if (stream.CanSeek)
+            {
+                long remaining = stream.Length - stream.Position;
+                if (remaining < 4 || length > (ulong)(remaining - 4))
+                    throw new InvalidDataException($"Truncated TFRecord payload: claimed {length} bytes, only {Math.Max(0, remaining - 4)} bytes available before EOF.");
+            }
+
+            byte[] payload = ReadExactBounded(stream, (int)length);
             stream.ReadExactly(footer);
 
             uint expectedDataCrc = BinaryPrimitives.ReadUInt32LittleEndian(footer);
@@ -641,6 +649,50 @@ public static class TfEventReader
         }
 
         return records;
+    }
+
+    private static byte[] ReadExactBounded(Stream stream, int length)
+    {
+        if (length == 0) return [];
+        if (stream.CanSeek)
+        {
+            byte[] buf = new byte[length];
+            stream.ReadExactly(buf);
+            return buf;
+        }
+
+        // For non-seekable streams, grow incrementally so a spoofed header on a short stream cannot pre-allocate up to MaxRecordBytes.
+        using var ms = new MemoryStream(Math.Min(length, 4096));
+        byte[] chunk = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Min(length, 65536));
+        try
+        {
+            int left = length;
+            while (left > 0)
+            {
+                int toRead = Math.Min(left, chunk.Length);
+                int r = stream.Read(chunk, 0, toRead);
+                if (r == 0)
+                    throw new EndOfStreamException($"Unexpected end of TFRecord stream with {left} bytes remaining.");
+                ms.Write(chunk, 0, r);
+                left -= r;
+            }
+            return ms.ToArray();
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(chunk);
+        }
+    }
+
+    private static ReadOnlySpan<byte> ReadLengthDelimited(ReadOnlySpan<byte> data, ref int pos)
+    {
+        ulong rawLen = ReadVarint(data, ref pos);
+        if (rawLen > int.MaxValue || rawLen > (ulong)(data.Length - pos))
+            throw new InvalidDataException($"Invalid protobuf length-delimited size {rawLen} ({data.Length - pos} remaining).");
+        int len = (int)rawLen;
+        ReadOnlySpan<byte> slice = data.Slice(pos, len);
+        pos += len;
+        return slice;
     }
 
     private static int ReadAtMost(Stream stream, byte[] buffer)
@@ -672,6 +724,7 @@ public static class TfEventReader
             switch (field, wire)
             {
                 case (1, 1):
+                    if (data.Length - pos < 8) throw new InvalidDataException("Truncated protobuf fixed64.");
                     wallTime = BitConverter.UInt64BitsToDouble(BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos, 8)));
                     pos += 8;
                     break;
@@ -679,14 +732,10 @@ public static class TfEventReader
                     step = unchecked((long)ReadVarint(data, ref pos));
                     break;
                 case (3, 2):
-                    int vLen = (int)ReadVarint(data, ref pos);
-                    fileVersion = Encoding.UTF8.GetString(data.Slice(pos, vLen));
-                    pos += vLen;
+                    fileVersion = Encoding.UTF8.GetString(ReadLengthDelimited(data, ref pos));
                     break;
                 case (5, 2):
-                    int sLen = (int)ReadVarint(data, ref pos);
-                    ParseSummary(data.Slice(pos, sLen), record);
-                    pos += sLen;
+                    ParseSummary(ReadLengthDelimited(data, ref pos), record);
                     break;
                 default:
                     SkipField(data, ref pos, wire);
@@ -715,9 +764,7 @@ public static class TfEventReader
             int wire = (int)(key & 7);
             if (field == 1 && wire == 2)
             {
-                int len = (int)ReadVarint(data, ref pos);
-                ParseSummaryValue(data.Slice(pos, len), target);
-                pos += len;
+                ParseSummaryValue(ReadLengthDelimited(data, ref pos), target);
             }
             else
             {
@@ -742,18 +789,15 @@ public static class TfEventReader
             switch (field, wire)
             {
                 case (1, 2):
-                    int tLen = (int)ReadVarint(data, ref pos);
-                    tag = Encoding.UTF8.GetString(data.Slice(pos, tLen));
-                    pos += tLen;
+                    tag = Encoding.UTF8.GetString(ReadLengthDelimited(data, ref pos));
                     break;
                 case (2, 5):
+                    if (data.Length - pos < 4) throw new InvalidDataException("Truncated protobuf fixed32.");
                     simpleVal = BitConverter.UInt32BitsToSingle(BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)));
                     pos += 4;
                     break;
                 case (5, 2):
-                    int hLen = (int)ReadVarint(data, ref pos);
-                    histo = ParseHistogram(data.Slice(pos, hLen));
-                    pos += hLen;
+                    histo = ParseHistogram(ReadLengthDelimited(data, ref pos));
                     break;
                 default:
                     SkipField(data, ref pos, wire);
@@ -804,21 +848,25 @@ public static class TfEventReader
                     pos += 8;
                     break;
                 case (6, 2):
-                    int lLen = (int)ReadVarint(data, ref pos);
-                    for (int off = 0; off < lLen; off += 8)
+                {
+                    ReadOnlySpan<byte> packed = ReadLengthDelimited(data, ref pos);
+                    if ((packed.Length & 7) != 0) throw new InvalidDataException("Truncated packed double array in TFHistogram.");
+                    for (int off = 0; off < packed.Length; off += 8)
                     {
-                        limits.Add(BitConverter.UInt64BitsToDouble(BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos + off, 8))));
+                        limits.Add(BitConverter.UInt64BitsToDouble(BinaryPrimitives.ReadUInt64LittleEndian(packed.Slice(off, 8))));
                     }
-                    pos += lLen;
                     break;
+                }
                 case (7, 2):
-                    int cLen = (int)ReadVarint(data, ref pos);
-                    for (int off = 0; off < cLen; off += 8)
+                {
+                    ReadOnlySpan<byte> packed = ReadLengthDelimited(data, ref pos);
+                    if ((packed.Length & 7) != 0) throw new InvalidDataException("Truncated packed double array in TFHistogram.");
+                    for (int off = 0; off < packed.Length; off += 8)
                     {
-                        counts.Add(BitConverter.UInt64BitsToDouble(BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos + off, 8))));
+                        counts.Add(BitConverter.UInt64BitsToDouble(BinaryPrimitives.ReadUInt64LittleEndian(packed.Slice(off, 8))));
                     }
-                    pos += cLen;
                     break;
+                }
                 default:
                     SkipField(data, ref pos, wire);
                     break;
@@ -847,6 +895,8 @@ public static class TfEventReader
             result |= (ulong)(b & 0x7F) << shift;
             if ((b & 0x80) == 0) return result;
             shift += 7;
+            if (shift >= 70)
+                throw new InvalidDataException("Malformed protobuf varint exceeds 10 bytes.");
         }
         throw new InvalidDataException("Truncated protobuf varint.");
     }
@@ -859,13 +909,17 @@ public static class TfEventReader
                 ReadVarint(data, ref pos);
                 break;
             case 1:
+                if (data.Length - pos < 8) throw new InvalidDataException("Truncated protobuf fixed64.");
                 pos += 8;
                 break;
             case 2:
-                int len = (int)ReadVarint(data, ref pos);
-                pos += len;
+                ulong rawLen = ReadVarint(data, ref pos);
+                if (rawLen > int.MaxValue || rawLen > (ulong)(data.Length - pos))
+                    throw new InvalidDataException($"Invalid protobuf length-delimited skip size {rawLen} ({data.Length - pos} remaining).");
+                pos += (int)rawLen;
                 break;
             case 5:
+                if (data.Length - pos < 4) throw new InvalidDataException("Truncated protobuf fixed32.");
                 pos += 4;
                 break;
             default:

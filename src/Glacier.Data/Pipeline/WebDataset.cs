@@ -264,9 +264,21 @@ public sealed class WebDataset : IDataset<WebDatasetSample>
             {
                 throw new InvalidDataException($"Truncated tar header in shard '{shardPath}'.");
             }
+            if (!VerifyTarChecksum(header))
+            {
+                throw new InvalidDataException($"Invalid tar header checksum in shard '{shardPath}'.");
+            }
 
             byte typeFlag = header[156];
             long size = ParseTarOctal(header.AsSpan(124, 12));
+            if (size < 0 || size > MaxTarEntryBytes)
+            {
+                throw new InvalidDataException($"Tar entry size {size} exceeds maximum allowed size ({MaxTarEntryBytes} bytes) in shard '{shardPath}'.");
+            }
+            if (typeFlag is (byte)'L' or (byte)'x' or (byte)'g' && size > MaxTarMetadataBytes)
+            {
+                throw new InvalidDataException($"Tar metadata entry size {size} exceeds maximum allowed size ({MaxTarMetadataBytes} bytes) in shard '{shardPath}'.");
+            }
             string rawName = ParseTarName(header);
 
             byte[] payload = size > 0 ? ReadExactTarBytes(stream, size) : [];
@@ -407,9 +419,40 @@ public sealed class WebDataset : IDataset<WebDatasetSample>
         return total;
     }
 
+    private const long MaxTarEntryBytes = 128L * 1024 * 1024;
+    private const long MaxTarMetadataBytes = 1024L * 1024;
+
+    private static bool VerifyTarChecksum(ReadOnlySpan<byte> header)
+    {
+        if (header.Length < 512) return false;
+        long stored;
+        try
+        {
+            stored = ParseTarOctal(header.Slice(148, 8));
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+
+        long unsignedSum = 0;
+        long signedSum = 0;
+        for (int i = 0; i < 512; i++)
+        {
+            byte b = (i >= 148 && i < 156) ? (byte)' ' : header[i];
+            unsignedSum += b;
+            signedSum += (sbyte)b;
+        }
+        return stored == unsignedSum || stored == signedSum;
+    }
+
     private static byte[] ReadExactTarBytes(Stream stream, long length)
     {
-        int len = checked((int)length);
+        if (length < 0 || length > MaxTarEntryBytes)
+        {
+            throw new InvalidDataException($"Tar entry size {length} exceeds maximum allowed size ({MaxTarEntryBytes} bytes).");
+        }
+        int len = (int)length;
         byte[] buf = GC.AllocateUninitializedArray<byte>(len);
         stream.ReadExactly(buf);
         return buf;

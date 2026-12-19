@@ -140,7 +140,7 @@ public static class DistributedCheckpointer
             ?? throw new InvalidDataException("Failed to deserialize checkpoint manifest.");
 
         string weightsFile = manifest.ShardFiles.Count > 0 ? manifest.ShardFiles[0] : ConsolidatedWeightsFileName;
-        string weightsPath = Path.Combine(directoryPath, weightsFile);
+        string weightsPath = ResolveConfinedCheckpointPath(directoryPath, weightsFile);
         var sd = SafeTensorsSerializer.Load(weightsPath);
         sd.LoadInto(layer, strict: strict);
         return manifest;
@@ -221,16 +221,26 @@ public static class DistributedCheckpointer
             throw new InvalidOperationException(
                 $"Sharded checkpoint WorldSize ({manifest.WorldSize}) does not match active FsdpShardGroup WorldSize ({shardGroup.WorldSize}).");
 
+        if (shardGroup.Rank < 0 || shardGroup.Rank >= manifest.ShardFiles.Count)
+            throw new InvalidDataException(
+                $"Sharded checkpoint manifest has {manifest.ShardFiles.Count} shard entries; rank {shardGroup.Rank} is out of range.");
+
         string shardName = manifest.ShardFiles[shardGroup.Rank];
-        string shardPath = Path.Combine(directoryPath, shardName);
+        string shardPath = ResolveConfinedCheckpointPath(directoryPath, shardName);
         var sd = SafeTensorsSerializer.Load(shardPath);
 
         using var loadedParams = sd.GetFloat32("shard.params");
+        if (loadedParams.ElementCount != shardGroup.ShardParameters.ElementCount)
+            throw new InvalidDataException(
+                $"Shard parameter tensor length ({loadedParams.ElementCount}) does not match expected ({shardGroup.ShardParameters.ElementCount}).");
         TensorCopyHelper.CopySpanToTensor(loadedParams.AsSpan(), shardGroup.ShardParameters);
 
         if (restoreGradients && sd.ContainsKey("shard.grads"))
         {
             using var loadedGrads = sd.GetFloat32("shard.grads");
+            if (loadedGrads.ElementCount != shardGroup.ShardGradients.ElementCount)
+                throw new InvalidDataException(
+                    $"Shard gradient tensor length ({loadedGrads.ElementCount}) does not match expected ({shardGroup.ShardGradients.ElementCount}).");
             TensorCopyHelper.CopySpanToTensor(loadedGrads.AsSpan(), shardGroup.ShardGradients);
         }
 
@@ -300,6 +310,8 @@ public static class DistributedCheckpointer
         ArgumentNullException.ThrowIfNull(context);
 
         string manifestPath = Path.Combine(directoryPath, ManifestFileName);
+        if (!File.Exists(manifestPath))
+            throw new FileNotFoundException($"Checkpoint manifest not found: {manifestPath}", manifestPath);
         string json = File.ReadAllText(manifestPath, Encoding.UTF8);
         var manifest = JsonSerializer.Deserialize(json, CheckpointJsonContext.Default.DistributedCheckpointManifest)
             ?? throw new InvalidDataException("Failed to deserialize checkpoint manifest.");
@@ -308,11 +320,18 @@ public static class DistributedCheckpointer
             throw new InvalidOperationException(
                 $"Checkpoint WorldSize ({manifest.WorldSize}) does not match coordinator WorldSize ({coordinator.WorldSize}).");
 
-        string shardPath = Path.Combine(directoryPath, manifest.ShardFiles[coordinator.Rank]);
+        if (coordinator.Rank < 0 || coordinator.Rank >= manifest.ShardFiles.Count)
+            throw new InvalidDataException(
+                $"Checkpoint manifest has {manifest.ShardFiles.Count} shard entries; rank {coordinator.Rank} is out of range.");
+
+        string shardPath = ResolveConfinedCheckpointPath(directoryPath, manifest.ShardFiles[coordinator.Rank]);
         var sd = SafeTensorsSerializer.Load(shardPath);
         foreach (int paramIdx in coordinator.OwnedParameterIndices)
         {
             using var tensor = sd.GetFloat32($"param.{paramIdx}");
+            if (tensor.ElementCount != coordinator.Parameters[paramIdx].ElementCount)
+                throw new InvalidDataException(
+                    $"Shard tensor 'param.{paramIdx}' length ({tensor.ElementCount}) does not match expected ({coordinator.Parameters[paramIdx].ElementCount}).");
             TensorCopyHelper.CopySpanToTensor(tensor.AsSpan(), coordinator.Parameters[paramIdx]);
         }
 
@@ -339,6 +358,100 @@ public static class DistributedCheckpointer
             ShardFiles = shardFiles,
             Metadata = state?.Metadata != null ? new Dictionary<string, string>(state.Metadata, StringComparer.Ordinal) : null
         };
+    }
+
+    private static string ResolveConfinedCheckpointPath(string directoryPath, string relativeFileName)
+    {
+        if (string.IsNullOrWhiteSpace(relativeFileName))
+            throw new InvalidDataException("Checkpoint manifest contains an empty shard file name.");
+        if (Path.IsPathRooted(relativeFileName) || !string.IsNullOrEmpty(Path.GetPathRoot(relativeFileName)))
+            throw new InvalidDataException($"Checkpoint shard path must be relative, got '{relativeFileName}'.");
+
+        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string rootCanonical = CanonicalizePathRootDown(Path.GetFullPath(directoryPath));
+        string rootPrefix = rootCanonical.EndsWith(Path.DirectorySeparatorChar)
+            ? rootCanonical
+            : rootCanonical + Path.DirectorySeparatorChar;
+
+        string combined = Path.GetFullPath(Path.Combine(rootPrefix, relativeFileName));
+        if (!combined.StartsWith(rootPrefix, comparison))
+            throw new InvalidDataException($"Checkpoint shard path '{relativeFileName}' escapes checkpoint directory '{directoryPath}'.");
+
+        string resolved = CanonicalizePathRootDown(combined);
+        if (!resolved.StartsWith(rootPrefix, comparison))
+            throw new InvalidDataException($"Checkpoint shard path '{relativeFileName}' escapes checkpoint directory '{directoryPath}' via symlink.");
+
+        return resolved;
+    }
+
+    private static string CanonicalizePathRootDown(string fullPath)
+    {
+        const int MaxSymlinkHops = 40;
+        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string normalized = Path.GetFullPath(fullPath);
+        string root = Path.GetPathRoot(normalized) ?? string.Empty;
+        if (string.IsNullOrEmpty(root) || string.Equals(normalized, root, cmp))
+            return normalized;
+
+        var pending = new Stack<string>();
+        string[] initialParts = normalized[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        for (int i = initialParts.Length - 1; i >= 0; i--)
+            pending.Push(initialParts[i]);
+
+        string current = root;
+        int hops = 0;
+        while (pending.Count > 0)
+        {
+            string seg = pending.Pop();
+            if (seg == ".") continue;
+            if (seg == "..")
+            {
+                string? parent = Path.GetDirectoryName(current);
+                if (!string.IsNullOrEmpty(parent)) current = parent;
+                continue;
+            }
+
+            string candidate = Path.Combine(current, seg);
+            string? linkTarget = TryGetImmediateLinkTarget(candidate, cmp);
+            if (linkTarget is not null)
+            {
+                if (++hops > MaxSymlinkHops)
+                    throw new InvalidDataException($"Too many symbolic link redirections while resolving '{fullPath}'.");
+
+                string targetFull = Path.IsPathRooted(linkTarget)
+                    ? Path.GetFullPath(linkTarget)
+                    : Path.GetFullPath(Path.Combine(current, linkTarget));
+                string targetRoot = Path.GetPathRoot(targetFull) ?? root;
+                string[] targetParts = targetFull[targetRoot.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+                for (int i = targetParts.Length - 1; i >= 0; i--)
+                    pending.Push(targetParts[i]);
+                current = targetRoot;
+                continue;
+            }
+            current = candidate;
+        }
+        return Path.GetFullPath(current);
+    }
+
+    private static string? TryGetImmediateLinkTarget(string path, StringComparison cmp)
+    {
+        string? root = Path.GetPathRoot(path);
+        if (!string.IsNullOrEmpty(root) &&
+            string.Equals(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                          root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), cmp))
+            return null;
+
+        try
+        {
+            FileAttributes attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) == 0)
+                return null;
+            return (attrs & FileAttributes.Directory) != 0
+                ? new DirectoryInfo(path).LinkTarget
+                : new FileInfo(path).LinkTarget;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     private static string FormatShardFileName(int rank, int worldSize)

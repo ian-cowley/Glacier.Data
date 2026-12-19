@@ -254,6 +254,13 @@ public sealed class DirectoryMediaDataset : IRandomAccessDataset<TensorSample>
 
     internal static Tensor<float> DecodeWav(string filePath, int? targetSamples)
     {
+        const long MaxWavFileBytes = 256L * 1024 * 1024;
+        const long MaxWavOutputSamples = 128L * 1024 * 1024;
+
+        var fileInfo = new FileInfo(filePath);
+        if (fileInfo.Length > MaxWavFileBytes)
+            throw new InvalidDataException($"WAV file exceeds maximum allowed size ({MaxWavFileBytes} bytes): {filePath}");
+
         byte[] data = File.ReadAllBytes(filePath);
         if (data.Length < 44 ||
             System.Text.Encoding.ASCII.GetString(data, 0, 4) != "RIFF" ||
@@ -273,8 +280,11 @@ public sealed class DirectoryMediaDataset : IRandomAccessDataset<TensorSample>
         {
             string chunkId = System.Text.Encoding.ASCII.GetString(data, pos, 4);
             int chunkSize = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos + 4, 4));
+            if (chunkSize < 0)
+                throw new InvalidDataException($"Invalid negative WAV chunk size ({chunkSize}) in '{chunkId}': {filePath}");
+
             int chunkBody = pos + 8;
-            if (chunkBody + chunkSize > data.Length) break;
+            if (chunkSize > data.Length - chunkBody) break;
 
             if (chunkId == "fmt " && chunkSize >= 16)
             {
@@ -289,40 +299,52 @@ public sealed class DirectoryMediaDataset : IRandomAccessDataset<TensorSample>
                 break;
             }
 
-            pos = chunkBody + chunkSize + (chunkSize & 1);
+            long nextPos = (long)chunkBody + chunkSize + (chunkSize & 1);
+            if (nextPos <= pos || nextPos > data.Length) break;
+            pos = (int)nextPos;
         }
 
-        if (dataOffset < 0 || channels == 0 || bitsPerSample == 0)
-            throw new InvalidDataException($"Missing fmt or data chunk in WAV file: {filePath}");
+        if (dataOffset < 0 || channels == 0 || bitsPerSample < 8 || (bitsPerSample % 8) != 0)
+            throw new InvalidDataException($"Missing or invalid fmt/data chunk in WAV file: {filePath}");
 
         int bytesPerSample = bitsPerSample / 8;
-        int frameBytes = channels * bytesPerSample;
+        int frameBytes = checked(channels * bytesPerSample);
         int frameCount = dataLength / frameBytes;
         int outSamples = targetSamples ?? frameCount;
+        if (outSamples < 0 || (long)channels * outSamples > MaxWavOutputSamples)
+            throw new InvalidDataException($"Requested WAV tensor dimensions [{channels}, {outSamples}] exceed limit: {filePath}");
 
         var tensor = new Tensor<float>(channels, outSamples);
-        var dst = tensor.AsSpan();
-        int copyFrames = Math.Min(frameCount, outSamples);
-
-        for (int s = 0; s < copyFrames; s++)
+        try
         {
-            for (int c = 0; c < channels; c++)
-            {
-                int byteIdx = dataOffset + s * frameBytes + c * bytesPerSample;
-                float val = (audioFormat, bitsPerSample) switch
-                {
-                    (1, 8) => (data[byteIdx] - 128) / 128.0f,
-                    (1, 16) => BinaryPrimitives.ReadInt16LittleEndian(data.AsSpan(byteIdx, 2)) / 32768.0f,
-                    (1, 24) => ReadInt24(data.AsSpan(byteIdx, 3)) / 8388608.0f,
-                    (1, 32) => BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(byteIdx, 4)) / 2147483648.0f,
-                    (3, 32) => BinaryPrimitives.ReadSingleLittleEndian(data.AsSpan(byteIdx, 4)),
-                    _ => throw new NotSupportedException($"Unsupported WAV format={audioFormat}, bits={bitsPerSample}.")
-                };
-                dst[c * outSamples + s] = val;
-            }
-        }
+            var dst = tensor.AsSpan();
+            int copyFrames = Math.Min(frameCount, outSamples);
 
-        return tensor;
+            for (int s = 0; s < copyFrames; s++)
+            {
+                for (int c = 0; c < channels; c++)
+                {
+                    int byteIdx = dataOffset + s * frameBytes + c * bytesPerSample;
+                    float val = (audioFormat, bitsPerSample) switch
+                    {
+                        (1, 8) => (data[byteIdx] - 128) / 128.0f,
+                        (1, 16) => BinaryPrimitives.ReadInt16LittleEndian(data.AsSpan(byteIdx, 2)) / 32768.0f,
+                        (1, 24) => ReadInt24(data.AsSpan(byteIdx, 3)) / 8388608.0f,
+                        (1, 32) => BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(byteIdx, 4)) / 2147483648.0f,
+                        (3, 32) => BinaryPrimitives.ReadSingleLittleEndian(data.AsSpan(byteIdx, 4)),
+                        _ => throw new NotSupportedException($"Unsupported WAV format={audioFormat}, bits={bitsPerSample}.")
+                    };
+                    dst[c * outSamples + s] = val;
+                }
+            }
+
+            return tensor;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
     }
 
     private static int ReadInt24(ReadOnlySpan<byte> s)
