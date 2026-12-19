@@ -80,6 +80,7 @@ Run `dotnet run -c Release`. You will find a CRC-32C-verified `.tfevents` file u
 
 ## Next Steps
 
+- Continue to [Tutorial 02: Glacier.Data v2.0.0 Deep Dive](02_v2_deep_dive.md) for sharded Parquet v2, Arrow IPC, WebDataset streaming, `GradScaler` overflow recovery, and zero-alloc `PinnedBatchMemoryPool` reuse.
 - Read the [User Manual](../manual.md) for `ShardedParquetDataset`, `WebDataset`, `DirectoryMediaDataset` (JPEG/WebP/PNG), `FsdpShardGroup`, and `DistributedCheckpointer`.
 - Inspect [Architecture](../architecture.md) for unmanaged staging lifetimes, FSDP/DDP collectives, and TFRecord binary framing.
 - Review [Benchmarks](../benchmarks.md) for multi-worker `AsyncPrefetchDataLoader` and `v2.0.0` streaming performance.

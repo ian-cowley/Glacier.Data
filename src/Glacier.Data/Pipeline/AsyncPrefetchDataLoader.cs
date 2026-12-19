@@ -44,6 +44,9 @@ public class AsyncPrefetchDataLoader<T> : IDataset<T>, IDisposable
     private readonly int _prefetchCount;
     private int _disposed;
 
+    /// <summary>Throws <see cref="ObjectDisposedException"/> if this loader has been disposed.</summary>
+    protected void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
     /// <summary>Gets the underlying dataset.</summary>
     public IDataset<T> Dataset => _dataset;
 
@@ -259,7 +262,7 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
             {
                 int n = _randomAccessSamples.Length;
                 int b = _options.BatchSize;
-                return _options.DropLast ? n / b : (n + b - 1) / b;
+                return _options.DropLast ? n / b : (n == 0 ? 0 : (n - 1) / b + 1);
             }
             return base.Count;
         }
@@ -269,6 +272,8 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
     public override async IAsyncEnumerable<TensorBatch> ReadAllAsync(
         [EnumeratorCancellation] CancellationToken ct = default)
     {
+        ThrowIfDisposed();
+
         if (_randomAccessSamples == null || _options.NumWorkers <= 1)
         {
             await foreach (var batch in base.ReadAllAsync(ct).ConfigureAwait(false))
@@ -287,7 +292,7 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
         int batchSize = _options.BatchSize;
         int numBatches = _options.DropLast
             ? totalSamples / batchSize
-            : (totalSamples + batchSize - 1) / batchSize;
+            : (totalSamples - 1) / batchSize + 1;
 
         if (numBatches == 0)
         {
@@ -323,6 +328,7 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
         int nextBatchIdx = -1;
         int workerCount = Math.Min(_options.NumWorkers, numBatches);
         var workers = new Task[workerCount];
+        Exception? firstWorkerError = null;
 
         for (int w = 0; w < workerCount; w++)
         {
@@ -331,49 +337,62 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
                 var tensorDs = _randomAccessSamples as TensorDataset;
                 List<TensorSample>? samples = tensorDs == null ? new List<TensorSample>(batchSize) : null;
 
-                while (!token.IsCancellationRequested)
+                try
                 {
-                    int bIdx = Interlocked.Increment(ref nextBatchIdx);
-                    if (bIdx >= numBatches) break;
-
-                    int start = bIdx * batchSize;
-                    int count = Math.Min(batchSize, totalSamples - start);
-                    TensorBatch? batch = null;
-                    try
+                    while (!token.IsCancellationRequested)
                     {
-                        if (tensorDs != null)
+                        int bIdx = Interlocked.Increment(ref nextBatchIdx);
+                        if (bIdx >= numBatches) break;
+
+                        int start = bIdx * batchSize;
+                        int count = Math.Min(batchSize, totalSamples - start);
+                        TensorBatch? batch = null;
+                        try
                         {
-                            bool ok = _options.Shuffle
-                                ? tensorDs.TryCollateBatch(indices.AsSpan(start, count), _activePool, out batch)
-                                : tensorDs.TryCollateContiguousBatch(start, count, _activePool, out batch);
-                            if (ok && batch != null)
+                            if (tensorDs != null)
                             {
-                                await channel.Writer.WriteAsync(batch, token).ConfigureAwait(false);
-                                batch = null;
-                                continue;
+                                bool ok = _options.Shuffle
+                                    ? tensorDs.TryCollateBatch(indices.AsSpan(start, count), _activePool, out batch)
+                                    : tensorDs.TryCollateContiguousBatch(start, count, _activePool, out batch);
+                                if (ok && batch != null)
+                                {
+                                    await channel.Writer.WriteAsync(batch, token).ConfigureAwait(false);
+                                    batch = null;
+                                    continue;
+                                }
                             }
-                        }
 
-                        samples ??= new List<TensorSample>(batchSize);
-                        for (int k = 0; k < count; k++)
-                        {
-                            samples.Add(_randomAccessSamples.GetItem(indices[start + k]));
-                        }
-                        batch = DatasetTransforms.CollateSamples(samples, _activePool);
-                        samples.Clear();
-                        await channel.Writer.WriteAsync(batch, token).ConfigureAwait(false);
-                        batch = null;
-                    }
-                    catch
-                    {
-                        batch?.Dispose();
-                        if (samples != null)
-                        {
-                            foreach (var s in samples) s.Dispose();
+                            samples ??= new List<TensorSample>(batchSize);
+                            for (int k = 0; k < count; k++)
+                            {
+                                samples.Add(_randomAccessSamples.GetItem(indices[start + k]));
+                            }
+                            batch = DatasetTransforms.CollateSamples(samples, _activePool);
                             samples.Clear();
+                            await channel.Writer.WriteAsync(batch, token).ConfigureAwait(false);
+                            batch = null;
                         }
-                        throw;
+                        catch
+                        {
+                            batch?.Dispose();
+                            if (samples != null)
+                            {
+                                foreach (var s in samples) s.Dispose();
+                                samples.Clear();
+                            }
+                            throw;
+                        }
                     }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref firstWorkerError, ex, null);
+                    try { linkedCts.Cancel(); } catch (ObjectDisposedException) { }
+                    throw;
                 }
             }, CancellationToken.None);
         }
@@ -385,13 +404,10 @@ public sealed class AsyncPrefetchDataLoader : AsyncPrefetchDataLoader<TensorBatc
                 await Task.WhenAll(workers).ConfigureAwait(false);
                 channel.Writer.TryComplete();
             }
-            catch (OperationCanceledException oce) when (token.IsCancellationRequested)
-            {
-                channel.Writer.TryComplete(oce);
-            }
             catch (Exception ex)
             {
-                channel.Writer.TryComplete(ex);
+                Exception completionError = Volatile.Read(ref firstWorkerError) ?? ex;
+                channel.Writer.TryComplete(completionError);
             }
         }, CancellationToken.None);
 

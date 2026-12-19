@@ -19,7 +19,7 @@
    - Maintain zero `System.Reflection` usage anywhere in `src/` and source-generated JSON serialization (`JsonSerializerContext`) for all metadata/manifest serialization.
    - Add `samples/Glacier.Data.Demo/Glacier.Data.Demo.csproj` to validate end-to-end `PublishAot=true` compilation and execution with zero `Glacier.*` trim/AOT warnings.
 3. **CI-Safe Hardware Guards:**
-   - Any test exercising `Glacier.Tensor 2.0.0` GPU paths (`GpuAccelerator.IsGpuAvailable`, `DeviceResidentTensor<T>`, CUDA/HIP/Vulkan/D3D12) will be annotated with `[Trait("Hardware", "Gpu")]` and verify real hardware availability without silent CPU fallback on explicit GPU targets, ensuring `dotnet test --filter "Hardware!=Gpu"` runs cleanly on GPU-less GitHub Actions runners.
+   - Any test exercising `Glacier.Tensor 2.0.0` GPU paths (`GpuAccelerator.IsGpuAvailable`, `DeviceResidentTensor<T>`, CUDA/HIP/Vulkan/D3D12) will be annotated with `[Trait("Hardware", "Gpu")]` and verify real hardware availability without silent CPU fallback on explicit GPU targets, so `dotnet test --filter "Hardware!=Gpu"` runs cleanly on GPU-less GitHub Actions runners.
 4. **Understated Professional Naming:**
    - Zero promotional buzzwords anywhere in code, identifiers, docs, or release notes.
 
